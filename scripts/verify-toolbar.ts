@@ -208,6 +208,28 @@ function grab(w: Win32, x: number, y: number, width: number, height: number): Ui
   }
 }
 
+/**
+ * Janela acelerada (D3D/wgpu) pode devolver frame preto pelo GDI. Uma bancada
+ * que mede preto em silêncio é pior que uma que falha: quatro cantos pretos não
+ * são um estado válido do app, então a captura é recusada.
+ */
+export function rejectBlackFrame(img: Img): void {
+  const black = (x: number, y: number) => {
+    const o = (y * img.w + x) * 4;
+    return img.px[o] === 0 && img.px[o + 1] === 0 && img.px[o + 2] === 0;
+  };
+  if (
+    [
+      [0, 0],
+      [img.w - 1, 0],
+      [0, img.h - 1],
+      [img.w - 1, img.h - 1],
+    ].every(([x, y]) => black(x, y))
+  ) {
+    throw new Error("os quatro cantos vieram pretos — o GDI não leu o frame (janela acelerada ou ocluída?)");
+  }
+}
+
 function findExe(): string {
   const target = process.env.CARGO_TARGET_DIR ?? join(ROOT, "target");
   const dirs = [join(target, "debug"), join(target, "release"), join(ROOT, "target", "debug"), join(ROOT, "target", "release")];
@@ -341,7 +363,9 @@ async function shot(asked: string | undefined): Promise<void> {
     await Bun.sleep(400);
   }
 
-  writeFileSync(out, encodePng({ w: width, h: height, px: grab(w, pt[0], pt[1], width, height) }));
+  const img = { w: width, h: height, px: grab(w, pt[0], pt[1], width, height) };
+  rejectBlackFrame(img);
+  writeFileSync(out, encodePng(img));
   w.user.SetWindowPos(hwnd, -2n, 0, 0, 0, 0, 0x0043);
 
   console.log(`title ${title}`);
@@ -354,7 +378,7 @@ async function shot(asked: string | undefined): Promise<void> {
 
 // ---------------------------------------------------------------- PNG
 
-type Img = { w: number; h: number; px: Uint8Array };
+export type Img = { w: number; h: number; px: Uint8Array };
 
 function paeth(a: number, b: number, c: number): number {
   const p = a + b - c;
@@ -365,7 +389,7 @@ function paeth(a: number, b: number, c: number): number {
 }
 
 /** Lê PNG 8-bit (cinza, cinza+alfa, RGB, RGBA), sem entrelaçamento, como RGBA. */
-function readPng(path: string): Img {
+export function readPng(path: string): Img {
   const buf = readFileSync(path);
   if (buf.length < 8 || buf.readUInt32BE(0) !== 0x89504e47) throw new Error(`${path} não é PNG`);
   let off = 8;
@@ -420,7 +444,7 @@ function readPng(path: string): Img {
   return { w, h, px };
 }
 
-function encodePng(img: Img): Buffer {
+export function encodePng(img: Img): Buffer {
   const stride = img.w * 4;
   const raw = Buffer.alloc((stride + 1) * img.h);
   for (let y = 0; y < img.h; y++) {
@@ -561,18 +585,23 @@ const take = (flag: string): string[] => {
   return free.slice(i + 1);
 };
 
-try {
-  if (free[0] === "--shot") await shot(take("--shot")[0]);
-  else if (free[0] === "--diff") {
-    const [a, b] = take("--diff");
-    if (!a || !b) usage(1);
-    diffPath(resolve(a), resolve(b));
-  } else if (free[0] === "--probe") {
-    const arg = take("--probe")[0];
-    if (!arg) usage(1);
-    probe(arg);
-  } else usage(1);
-} catch (e) {
-  console.error(`erro: ${(e as Error).message}`);
-  process.exit(1);
+async function main(): Promise<void> {
+  try {
+    if (free[0] === "--shot") await shot(take("--shot")[0]);
+    else if (free[0] === "--diff") {
+      const [a, b] = take("--diff");
+      if (!a || !b) usage(1);
+      diffPath(resolve(a), resolve(b));
+    } else if (free[0] === "--probe") {
+      const arg = take("--probe")[0];
+      if (!arg) usage(1);
+      probe(arg);
+    } else usage(1);
+  } catch (e) {
+    console.error(`erro: ${(e as Error).message}`);
+    process.exit(1);
+  }
 }
+
+// Importar o módulo (no `bun test`) não pode rodar o CLI.
+if (import.meta.main) await main();
