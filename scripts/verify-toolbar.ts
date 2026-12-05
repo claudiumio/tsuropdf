@@ -326,47 +326,41 @@ async function shot(asked: string | undefined): Promise<void> {
   // O terminal que roda este comando fica na frente da janela do app. HWND_TOPMOST
   // sobe a janela na ordem Z sem depender do direito de assumir o primeiro plano.
   const raised = w.user.SetWindowPos(hwnd, -1n, 0, 0, 0, 0, 0x0043);
-  await Bun.sleep(400);
-
   const pt = new Int32Array(2);
-  if (!w.user.ClientToScreen(hwnd, ptr(pt))) {
-    console.error("captura falhou: ClientToScreen falhou");
-    process.exit(1);
-  }
-
-  if (opts.click) {
-    const [cx, cy] = opts.click.split(",").map(Number);
-    const cp = new Int32Array([cx, cy]);
-    if (!w.user.ClientToScreen(hwnd, ptr(cp))) {
-      console.error("captura falhou: ClientToScreen falhou no clique");
-      process.exit(1);
-    }
-    w.user.SetCursorPos(cp[0], cp[1]);
-    await Bun.sleep(150);
-    w.user.mouse_event(0x0002, 0, 0, 0, 0);
-    await Bun.sleep(60);
-    w.user.mouse_event(0x0004, 0, 0, 0, 0);
-    // Ponteiro longe da lista: hover parado não entra na medida.
-    w.user.SetCursorPos(pt[0] + width - 2, pt[1] + height - 2);
-    await Bun.sleep(500);
-  }
-
-  if (opts.key) {
-    const vk = VK[opts.key.toLowerCase()];
-    if (vk === undefined) {
-      console.error(`captura falhou: tecla desconhecida: ${opts.key}`);
-      process.exit(1);
-    }
-    w.user.keybd_event(vk, 0, 0, 0);
-    await Bun.sleep(60);
-    w.user.keybd_event(vk, 0, 2, 0);
+  try {
     await Bun.sleep(400);
-  }
+    if (!w.user.ClientToScreen(hwnd, ptr(pt))) throw new Error("ClientToScreen falhou");
 
-  const img = { w: width, h: height, px: grab(w, pt[0], pt[1], width, height) };
-  rejectBlackFrame(img);
-  writeFileSync(out, encodePng(img));
-  w.user.SetWindowPos(hwnd, -2n, 0, 0, 0, 0, 0x0043);
+    if (opts.click) {
+      const [cx, cy] = opts.click.split(",").map(Number);
+      const cp = new Int32Array([cx, cy]);
+      if (!w.user.ClientToScreen(hwnd, ptr(cp))) throw new Error("ClientToScreen falhou no clique");
+      w.user.SetCursorPos(cp[0], cp[1]);
+      await Bun.sleep(150);
+      w.user.mouse_event(0x0002, 0, 0, 0, 0);
+      await Bun.sleep(60);
+      w.user.mouse_event(0x0004, 0, 0, 0, 0);
+      // Ponteiro longe da lista: hover parado não entra na medida.
+      w.user.SetCursorPos(pt[0] + width - 2, pt[1] + height - 2);
+      await Bun.sleep(500);
+    }
+
+    if (opts.key) {
+      const vk = VK[opts.key.toLowerCase()];
+      if (vk === undefined) throw new Error(`tecla desconhecida: ${opts.key}`);
+      w.user.keybd_event(vk, 0, 0, 0);
+      await Bun.sleep(60);
+      w.user.keybd_event(vk, 0, 2, 0);
+      await Bun.sleep(400);
+    }
+
+    const img = { w: width, h: height, px: grab(w, pt[0], pt[1], width, height) };
+    rejectBlackFrame(img);
+    writeFileSync(out, encodePng(img));
+  } finally {
+    // Mesmo com a captura recusada, a janela volta à ordem Z normal.
+    w.user.SetWindowPos(hwnd, -2n, 0, 0, 0, 0, 0x0043);
+  }
 
   console.log(`title ${title}`);
   console.log(`client ${width}x${height} at ${pt[0]},${pt[1]}`);

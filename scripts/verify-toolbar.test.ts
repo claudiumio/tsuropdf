@@ -56,4 +56,19 @@ describe("rejectBlackFrame", () => {
     colored[0] = 1;
     expect(() => rejectBlackFrame({ w: 4, h: 4, px: colored })).not.toThrow();
   });
+
+  test("não recusa o chrome mais escuro (#181818) nos quatro cantos", () => {
+    const px = new Uint8Array(4 * 4 * 4);
+    for (const [x, y] of [
+      [0, 0],
+      [3, 0],
+      [0, 3],
+      [3, 3],
+    ]) {
+      const o = (y * 4 + x) * 4;
+      px[o] = px[o + 1] = px[o + 2] = 0x18;
+      px[o + 3] = 255;
+    }
+    expect(() => rejectBlackFrame({ w: 4, h: 4, px })).not.toThrow();
+  });
 });

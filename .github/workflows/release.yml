@@ -108,6 +108,8 @@ jobs:
           cargo test -p tsuro-sign --lib
       - name: Testes do instalador Bun
         run: bun test scripts/install-tsuro
+      - name: Teste da bancada visual
+        run: bun test scripts/verify-toolbar.test.ts
       - name: DMG
         run: ./scripts/bundle-macos.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
