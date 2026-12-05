@@ -3,7 +3,7 @@
 // uma mudança de interface é número: esta sonda abre o app, recorta a área
 // cliente, conta pixel que mudou e lê cor por ponto.
 //
-//   bun scripts/verify-toolbar.ts --shot [arquivo.png] [--click x,y] [--key down|up|enter|esc]
+//   bun scripts/verify-toolbar.ts --shot [arquivo.png] [--click x,y] [--key down|up|pgdn|pgup|enter|esc]
 //   bun scripts/verify-toolbar.ts --diff <a.png> <b.png> [--tolerance N]
 //   bun scripts/verify-toolbar.ts --probe x,y[,x,y...] [--from arquivo.png]
 //
@@ -12,7 +12,8 @@
 // `--probe` achar o shot mais recente sem argumento. Ver docs/design/04-bancada-visual.md.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { inflateSync } from "node:zlib";
+import { dlopen, FFIType, ptr } from "bun:ffi";
+import { deflateSync, inflateSync } from "node:zlib";
 
 const ROOT = join(import.meta.dir, "..");
 const WORK = join(ROOT, ".verify");
@@ -38,13 +39,13 @@ for (let i = 0; i < argv.length; i++) {
 function usage(code: number): never {
   const doc = [
     "uso:",
-    "  bun scripts/verify-toolbar.ts --shot [arquivo.png] [--click x,y] [--key down|up|enter|esc]",
+    "  bun scripts/verify-toolbar.ts --shot [arquivo.png] [--click x,y] [--key down|up|pgdn|pgup|enter|esc]",
     "  bun scripts/verify-toolbar.ts --diff <a.png> <b.png> [--tolerance N]",
     "  bun scripts/verify-toolbar.ts --probe x,y[,x,y...] [--from arquivo.png]",
     "",
     "--shot       abre (ou reaproveita) o TsuruPDF com public/samples/guia-folio.pdf e recorta a área cliente",
     "--click      com --shot, clica o ponto da área cliente antes de recortar (abre menu, escolhe linha)",
-    "--key        com --shot, manda uma tecla depois do clique: down, up, enter ou esc",
+    "--key        com --shot, manda uma tecla depois do clique: down, up, pgdn, pgup, enter ou esc",
     "--diff       conta os pixels diferentes entre dois shots e desenha as caixas das diferenças",
     "--probe      imprime a cor de cada ponto no shot mais recente (ou em --from)",
     "--tolerance  canal máximo que conta como igual no --diff (padrão 0, exato)",
@@ -57,154 +58,155 @@ function usage(code: number): never {
 // ---------------------------------------------------------------- captura
 
 /**
- * Passa por PowerShell porque a receita já está provada neste dispositivo:
- * `AttachThreadInput` antes de `SetForegroundWindow` (sem isso o app não sobe
- * para a frente e as teclas não chegam), `SetWindowPos` com `HWND_TOPMOST`
- * antes do `CopyFromScreen` (o terminal que roda o comando fica na frente e o
- * recorte pega o terminal) e `GetClientRect`+`ClientToScreen`, porque o rect da
- * janela inclui title bar e sombra e corta a barra.
+ * O `--shot` fala com o Windows por `bun:ffi` (user32 + GDI) e grava o PNG com
+ * o codificador da casa. Nenhuma etapa compila C# em runtime: `Add-Type
+ * -TypeDefinition` manda o Roslyn escrever uma DLL descartável no TEMP, e o
+ * heurístico do Avira marca essa DLL como `TR/W32.MalwareX` — era isso que
+ * fazia a bancada disparar "ameaça bloqueada" a cada captura. O PowerShell que
+ * sobra só abre ou reaproveita o processo e lê o `MainWindowHandle`; cmdlet e
+ * assembly carregado não compilam nada.
  */
-const CAPTURE_PS = String.raw`
+const LAUNCH_PS = String.raw`
 param(
   [Parameter(Mandatory=$true)][string]$Exe,
   [Parameter(Mandatory=$true)][string]$Pdf,
-  [Parameter(Mandatory=$true)][string]$Out,
   [string]$WorkDir = "",
-  [switch]$Fresh,
-  [string]$Click = "",
-  [string]$Key = "",
-  [int]$TimeoutMs = 20000,
-  [int]$SettleMs = 1400
+  [switch]$Fresh
 )
 $ErrorActionPreference = "Stop"
-
-Add-Type -AssemblyName System.Drawing
-Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public class V {
-  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
-  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
-  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
-  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
-  [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
-  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, IntPtr pid);
-  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool f);
-  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
-  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-  [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
-  [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
-  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
-  public struct RECT { public int Left, Top, Right, Bottom; }
-  public struct POINT { public int X, Y; }
-}
-'@
-[V]::SetProcessDPIAware() | Out-Null
-
-function Fail($msg) { Write-Output "error $msg"; exit 1 }
 
 $proc = $null
 $reused = $false
 if (-not $Fresh) {
-  $running = @(Get-Process -Name TsuruPDF -ErrorAction SilentlyContinue)
+  # Com mais de uma janela aberta, medir a mais recente: é a que o --fresh acabou de subir.
+  $running = @(Get-Process -Name TsuruPDF -ErrorAction SilentlyContinue | Sort-Object StartTime -Descending)
   if ($running.Count -gt 0) { $proc = $running[0]; $reused = $true }
 }
 if ($null -eq $proc) {
-  if (-not (Test-Path $Exe)) { Fail "binario ausente: $Exe" }
+  if (-not (Test-Path $Exe)) { Write-Output "error binario ausente: $Exe"; exit 1 }
   $quoted = '"' + $Pdf + '"'
   if ($WorkDir) { $proc = Start-Process -FilePath $Exe -ArgumentList $quoted -WorkingDirectory $WorkDir -PassThru }
   else { $proc = Start-Process -FilePath $Exe -ArgumentList $quoted -PassThru }
 }
 
-$deadline = (Get-Date).AddMilliseconds($TimeoutMs)
-$h = [IntPtr]::Zero
-$w = 0
-$ht = 0
-# A janela só existe para o GetClientRect depois do primeiro frame: esperar o
-# handle aparecer não basta, a área cliente fica 0x0 por um instante.
+$deadline = (Get-Date).AddMilliseconds(20000)
+$h = 0
+# O handle aparece antes do primeiro frame: a área cliente pode responder 0x0
+# por um instante, e essa espera é feita do lado do Bun, com GetClientRect.
 while ((Get-Date) -lt $deadline) {
-  if ($proc.HasExited) { Fail "o processo $($proc.Id) saiu antes de abrir a janela" }
+  if ($proc.HasExited) { Write-Output "error o processo $($proc.Id) saiu antes de abrir a janela"; exit 1 }
   $proc.Refresh()
-  # MainWindowHandle vem vazio em momentos de recriação da janela; tratar vazio e
-  # zero do mesmo jeito evita passar null para a API do Windows.
-  $cand = $null
-  try { $cand = [IntPtr]$proc.MainWindowHandle } catch { $cand = $null }
-  if ($null -ne $cand -and $cand -ne [IntPtr]::Zero) {
-    if ($cand -ne $h) {
-      $h = $cand
-      if ([V]::IsIconic($h)) { [V]::ShowWindow($h, 9) | Out-Null }
-      $fgT = [V]::GetWindowThreadProcessId([V]::GetForegroundWindow(), [IntPtr]::Zero)
-      $me = [V]::GetCurrentThreadId()
-      [V]::AttachThreadInput($me, $fgT, $true) | Out-Null
-      [V]::SetForegroundWindow($h) | Out-Null
-      [V]::AttachThreadInput($me, $fgT, $false) | Out-Null
-      Start-Sleep -Milliseconds $SettleMs
-    }
-    $cr = New-Object V+RECT
-    if ([V]::GetClientRect($h, [ref]$cr)) {
-      $w = $cr.Right - $cr.Left
-      $ht = $cr.Bottom - $cr.Top
-      if ($w -gt 0 -and $ht -gt 0) { break }
-    }
-  }
+  $cand = $proc.MainWindowHandle
+  if ($cand -ne [IntPtr]::Zero) { $h = $cand.ToInt64(); break }
   Start-Sleep -Milliseconds 120
 }
-if ($h -eq [IntPtr]::Zero) { Fail "sem janela depois de $($TimeoutMs)ms (pid $($proc.Id))" }
-if ($w -le 0 -or $ht -le 0) { Fail "area cliente vazia depois de $($TimeoutMs)ms (pid $($proc.Id))" }
-
-# O terminal que roda este comando fica na frente da janela do app. HWND_TOPMOST
-# sobe a janela na ordem Z sem depender do direito de assumir o primeiro plano,
-# que o Windows recusa para quem não é o processo ativo.
-$raised = [V]::SetWindowPos($h, [IntPtr]::new(-1), 0, 0, 0, 0, 0x0043)
-Start-Sleep -Milliseconds 400
-
-$pt = New-Object V+POINT
-$pt.X = 0
-$pt.Y = 0
-if (-not [V]::ClientToScreen($h, [ref]$pt)) { Fail "ClientToScreen falhou" }
-
-if ($Click) {
-  $parts = $Click.Split(",")
-  $cp = New-Object V+POINT
-  $cp.X = [int]$parts[0]
-  $cp.Y = [int]$parts[1]
-  if (-not [V]::ClientToScreen($h, [ref]$cp)) { Fail "ClientToScreen falhou no clique" }
-  [V]::SetCursorPos($cp.X, $cp.Y) | Out-Null
-  Start-Sleep -Milliseconds 150
-  [V]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
-  Start-Sleep -Milliseconds 60
-  [V]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
-  # Ponteiro longe da lista: hover parado não entra na medida.
-  [V]::SetCursorPos($pt.X + $w - 2, $pt.Y + $ht - 2) | Out-Null
-  Start-Sleep -Milliseconds 500
-}
-
-if ($Key) {
-  $vk = switch ($Key) { "down" { 0x28 } "up" { 0x26 } "enter" { 0x0D } "esc" { 0x1B } default { Fail "tecla desconhecida: $Key" } }
-  [V]::keybd_event([byte]$vk, 0, 0, [UIntPtr]::Zero)
-  Start-Sleep -Milliseconds 60
-  [V]::keybd_event([byte]$vk, 0, 2, [UIntPtr]::Zero)
-  Start-Sleep -Milliseconds 400
-}
-
-$bmp = New-Object System.Drawing.Bitmap($w, $ht)
-$g = [System.Drawing.Graphics]::FromImage($bmp)
-try { $g.CopyFromScreen($pt.X, $pt.Y, 0, 0, $bmp.Size) } finally { $g.Dispose() }
-$dir = Split-Path -Parent $Out
-if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-$bmp.Save($Out, [System.Drawing.Imaging.ImageFormat]::Png)
-$bmp.Dispose()
-[V]::SetWindowPos($h, [IntPtr]::new(-2), 0, 0, 0, 0, 0x0043) | Out-Null
+if ($h -eq 0) { Write-Output "error sem janela depois de 20000ms (pid $($proc.Id))"; exit 1 }
 
 Write-Output "pid $($proc.Id)"
 Write-Output "reused $reused"
+Write-Output "hwnd $h"
 Write-Output "title $($proc.MainWindowTitle)"
-Write-Output "client $($w)x$($ht) at $($pt.X),$($pt.Y)"
-Write-Output "raised $raised"
-Write-Output "saved $Out"
 `;
+
+const TIMEOUT_MS = 20000;
+const SETTLE_MS = 1400;
+
+const VK: Record<string, number> = { down: 0x28, up: 0x26, pgdn: 0x22, pgup: 0x21, enter: 0x0d, esc: 0x1b };
+
+function win32() {
+  const user = dlopen("user32.dll", {
+    SetProcessDPIAware: { args: [], returns: FFIType.bool },
+    GetForegroundWindow: { args: [], returns: FFIType.ptr },
+    SetForegroundWindow: { args: [FFIType.ptr], returns: FFIType.bool },
+    GetClientRect: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.bool },
+    ClientToScreen: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.bool },
+    GetWindowThreadProcessId: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
+    AttachThreadInput: { args: [FFIType.u32, FFIType.u32, FFIType.bool], returns: FFIType.bool },
+    IsIconic: { args: [FFIType.ptr], returns: FFIType.bool },
+    ShowWindow: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.bool },
+    SetWindowPos: {
+      args: [FFIType.ptr, FFIType.i64, FFIType.i32, FFIType.i32, FFIType.i32, FFIType.i32, FFIType.u32],
+      returns: FFIType.bool,
+    },
+    SetCursorPos: { args: [FFIType.i32, FFIType.i32], returns: FFIType.bool },
+    mouse_event: { args: [FFIType.u32, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.ptr], returns: FFIType.void },
+    keybd_event: { args: [FFIType.u8, FFIType.u8, FFIType.u32, FFIType.ptr], returns: FFIType.void },
+    GetDC: { args: [FFIType.ptr], returns: FFIType.ptr },
+    ReleaseDC: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+  });
+  const gdi = dlopen("gdi32.dll", {
+    CreateCompatibleDC: { args: [FFIType.ptr], returns: FFIType.ptr },
+    CreateCompatibleBitmap: { args: [FFIType.ptr, FFIType.i32, FFIType.i32], returns: FFIType.ptr },
+    SelectObject: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.ptr },
+    BitBlt: {
+      args: [FFIType.ptr, FFIType.i32, FFIType.i32, FFIType.i32, FFIType.i32, FFIType.ptr, FFIType.i32, FFIType.i32, FFIType.u32],
+      returns: FFIType.bool,
+    },
+    GetDIBits: {
+      args: [FFIType.ptr, FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.u32],
+      returns: FFIType.i32,
+    },
+    DeleteObject: { args: [FFIType.ptr], returns: FFIType.bool },
+    DeleteDC: { args: [FFIType.ptr], returns: FFIType.bool },
+  });
+  const kernel = dlopen("kernel32.dll", { GetCurrentThreadId: { args: [], returns: FFIType.u32 } });
+  return { user: user.symbols, gdi: gdi.symbols, kernel: kernel.symbols };
+}
+
+type Win32 = ReturnType<typeof win32>;
+
+/**
+ * Sobe a janela para o primeiro plano. Sem o `AttachThreadInput` o Windows
+ * recusa o `SetForegroundWindow` de quem não é o processo ativo, e as teclas
+ * não chegam ao app.
+ */
+function activate(w: Win32, hwnd: bigint): void {
+  if (w.user.IsIconic(hwnd)) w.user.ShowWindow(hwnd, 9);
+  const fgThread = w.user.GetWindowThreadProcessId(w.user.GetForegroundWindow(), ptr(new Int32Array(1)));
+  const me = w.kernel.GetCurrentThreadId();
+  w.user.AttachThreadInput(me, fgThread, true);
+  w.user.SetForegroundWindow(hwnd);
+  w.user.AttachThreadInput(me, fgThread, false);
+}
+
+/**
+ * Recorta a área cliente do screen DC. `BitBlt` com `SRCCOPY` é o mesmo caminho
+ * que o `Graphics.CopyFromScreen` usava; o encoder do PNG muda, o pixel não.
+ */
+function grab(w: Win32, x: number, y: number, width: number, height: number): Uint8Array {
+  const screen = w.user.GetDC(0);
+  const mem = w.gdi.CreateCompatibleDC(screen);
+  const bmp = w.gdi.CreateCompatibleBitmap(screen, width, height);
+  if (!screen || !mem || !bmp) throw new Error("GDI não criou o bitmap de captura");
+  const old = w.gdi.SelectObject(mem, bmp);
+  try {
+    if (!w.gdi.BitBlt(mem, 0, 0, width, height, screen, x, y, 0x00cc0020)) throw new Error("BitBlt falhou");
+    // DIB top-down: biHeight negativo. O GetDIBits exige o bitmap fora do DC.
+    const info = Buffer.alloc(40);
+    info.writeUInt32LE(40, 0);
+    info.writeInt32LE(width, 4);
+    info.writeInt32LE(-height, 8);
+    info.writeUInt16LE(1, 12);
+    info.writeUInt16LE(32, 14);
+    const bits = Buffer.alloc(width * height * 4);
+    w.gdi.SelectObject(mem, old);
+    if (w.gdi.GetDIBits(mem, bmp, 0, height, ptr(bits), ptr(info), 0) !== height) throw new Error("GetDIBits falhou");
+    // BGRA (DIB) -> RGBA (PNG e --diff).
+    const px = new Uint8Array(width * height * 4);
+    for (let i = 0; i < width * height; i++) {
+      const o = i * 4;
+      px[o] = bits[o + 2];
+      px[o + 1] = bits[o + 1];
+      px[o + 2] = bits[o];
+      px[o + 3] = 255;
+    }
+    return px;
+  } finally {
+    w.gdi.DeleteObject(bmp);
+    w.gdi.DeleteDC(mem);
+    w.user.ReleaseDC(0, screen);
+  }
+}
 
 function findExe(): string {
   const target = process.env.CARGO_TARGET_DIR ?? join(ROOT, "target");
@@ -219,10 +221,10 @@ function findExe(): string {
   process.exit(1);
 }
 
-function shot(asked: string | undefined): void {
+async function shot(asked: string | undefined): Promise<void> {
   if (process.platform !== "win32") {
     console.error(
-      "o --shot abre a janela e recorta a área cliente só no Windows (user32 + GDI via PowerShell).\n" +
+      "o --shot abre a janela e recorta a área cliente só no Windows (user32 + GDI via bun:ffi).\n" +
         "No macOS capture a janela com o `screencapture` do sistema e use --diff/--probe no PNG, que são puros.",
     );
     process.exit(1);
@@ -230,8 +232,8 @@ function shot(asked: string | undefined): void {
   const out = resolve(asked ?? join(WORK, "shot.png"));
   mkdirSync(dirname(out), { recursive: true });
   mkdirSync(WORK, { recursive: true });
-  const ps1 = join(WORK, "capture.ps1");
-  writeFileSync(ps1, CAPTURE_PS);
+  const ps1 = join(WORK, "launch.ps1");
+  writeFileSync(ps1, LAUNCH_PS);
 
   const args = [
     "-NoProfile",
@@ -244,14 +246,10 @@ function shot(asked: string | undefined): void {
     findExe(),
     "-Pdf",
     SAMPLE,
-    "-Out",
-    out,
     "-WorkDir",
     ROOT,
   ];
   if (opts.fresh) args.push("-Fresh");
-  if (opts.click) args.push("-Click", opts.click);
-  if (opts.key) args.push("-Key", opts.key);
 
   const run = Bun.spawnSync(["powershell", ...args], { stdout: "pipe", stderr: "pipe" });
   const text = new TextDecoder().decode(run.stdout).trim();
@@ -267,12 +265,91 @@ function shot(asked: string | undefined): void {
     console.error(`captura falhou (exit ${run.exitCode})\n${text}\n${err}`);
     process.exit(1);
   }
-  for (const l of lines) if (l.startsWith("client ") || l.startsWith("title ")) console.log(l);
+  const field = (name: string) => lines.find((l) => l.startsWith(`${name} `))?.slice(name.length + 1) ?? "";
+  const pid = Number(field("pid"));
+  let hwnd = BigInt(field("hwnd"));
+  const title = field("title");
+  const reused = field("reused") === "True";
+
+  const w = win32();
+  w.user.SetProcessDPIAware();
+  activate(w, hwnd);
+  await Bun.sleep(SETTLE_MS);
+
+  const rect = new Int32Array(4);
+  let width = 0;
+  let height = 0;
+  let checked = Date.now();
+  const deadline = Date.now() + TIMEOUT_MS;
+  while (!w.user.GetClientRect(hwnd, ptr(rect)) || (width = rect[2] - rect[0]) <= 0 || (height = rect[3] - rect[1]) <= 0) {
+    if (Date.now() >= deadline) {
+      console.error(`captura falhou: area cliente vazia depois de ${TIMEOUT_MS}ms (pid ${pid})`);
+      process.exit(1);
+    }
+    // O `MainWindowHandle` pode trocar quando a janela real substitui a primeira
+    // (o app cria a superfície depois). Relê de vez em quando em vez de insistir
+    // num handle que já morreu.
+    if (Date.now() - checked > 1500) {
+      checked = Date.now();
+      const now = Number(Bun.spawnSync(["powershell", "-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${pid} -ErrorAction SilentlyContinue).MainWindowHandle`], { stdout: "pipe", stderr: "pipe" }).stdout.toString().trim());
+      if (now > 0 && BigInt(now) !== hwnd) {
+        hwnd = BigInt(now);
+        activate(w, hwnd);
+        await Bun.sleep(SETTLE_MS);
+      }
+    }
+    await Bun.sleep(120);
+  }
+
+  // O terminal que roda este comando fica na frente da janela do app. HWND_TOPMOST
+  // sobe a janela na ordem Z sem depender do direito de assumir o primeiro plano.
+  const raised = w.user.SetWindowPos(hwnd, -1n, 0, 0, 0, 0, 0x0043);
+  await Bun.sleep(400);
+
+  const pt = new Int32Array(2);
+  if (!w.user.ClientToScreen(hwnd, ptr(pt))) {
+    console.error("captura falhou: ClientToScreen falhou");
+    process.exit(1);
+  }
+
+  if (opts.click) {
+    const [cx, cy] = opts.click.split(",").map(Number);
+    const cp = new Int32Array([cx, cy]);
+    if (!w.user.ClientToScreen(hwnd, ptr(cp))) {
+      console.error("captura falhou: ClientToScreen falhou no clique");
+      process.exit(1);
+    }
+    w.user.SetCursorPos(cp[0], cp[1]);
+    await Bun.sleep(150);
+    w.user.mouse_event(0x0002, 0, 0, 0, 0);
+    await Bun.sleep(60);
+    w.user.mouse_event(0x0004, 0, 0, 0, 0);
+    // Ponteiro longe da lista: hover parado não entra na medida.
+    w.user.SetCursorPos(pt[0] + width - 2, pt[1] + height - 2);
+    await Bun.sleep(500);
+  }
+
+  if (opts.key) {
+    const vk = VK[opts.key.toLowerCase()];
+    if (vk === undefined) {
+      console.error(`captura falhou: tecla desconhecida: ${opts.key}`);
+      process.exit(1);
+    }
+    w.user.keybd_event(vk, 0, 0, 0);
+    await Bun.sleep(60);
+    w.user.keybd_event(vk, 0, 2, 0);
+    await Bun.sleep(400);
+  }
+
+  writeFileSync(out, encodePng({ w: width, h: height, px: grab(w, pt[0], pt[1], width, height) }));
+  w.user.SetWindowPos(hwnd, -2n, 0, 0, 0, 0, 0x0043);
+
+  console.log(`title ${title}`);
+  console.log(`client ${width}x${height} at ${pt[0]},${pt[1]}`);
   writeFileSync(LAST, out);
   console.log(`saved ${out}`);
-  const by = lines.find((l) => l.startsWith("reused "));
-  console.log(by === "reused True" ? "janela reaproveitada (use --fresh para uma nova)" : "janela nova");
-  if (lines.includes("raised False")) console.log("atenção: não consegui subir a janela na ordem Z; outra janela pode estar por cima");
+  console.log(reused ? "janela reaproveitada (use --fresh para uma nova)" : "janela nova");
+  if (!raised) console.log("atenção: não consegui subir a janela na ordem Z; outra janela pode estar por cima");
 }
 
 // ---------------------------------------------------------------- PNG
@@ -341,6 +418,34 @@ function readPng(path: string): Img {
     else { px[o] = flat[s]; px[o + 1] = flat[s + 1]; px[o + 2] = flat[s + 2]; px[o + 3] = flat[s + 3]; }
   }
   return { w, h, px };
+}
+
+function encodePng(img: Img): Buffer {
+  const stride = img.w * 4;
+  const raw = Buffer.alloc((stride + 1) * img.h);
+  for (let y = 0; y < img.h; y++) {
+    raw[y * (stride + 1)] = 0;
+    Buffer.from(img.px.buffer, img.px.byteOffset + y * stride, stride).copy(raw, y * (stride + 1) + 1);
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(img.w, 0);
+  ihdr.writeUInt32BE(img.h, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const chunk = (type: string, data: Buffer): Buffer => {
+    const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
+    const head = Buffer.alloc(4);
+    head.writeUInt32BE(data.length, 0);
+    const sum = Buffer.alloc(4);
+    sum.writeUInt32BE(Bun.hash.crc32(body) >>> 0, 0);
+    return Buffer.concat([head, body, sum]);
+  };
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", ihdr),
+    chunk("IDAT", deflateSync(raw)),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
 }
 
 const hex = (px: Uint8Array, o: number): string =>
@@ -457,7 +562,7 @@ const take = (flag: string): string[] => {
 };
 
 try {
-  if (free[0] === "--shot") shot(take("--shot")[0]);
+  if (free[0] === "--shot") await shot(take("--shot")[0]);
   else if (free[0] === "--diff") {
     const [a, b] = take("--diff");
     if (!a || !b) usage(1);
