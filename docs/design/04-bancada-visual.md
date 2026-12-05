@@ -8,7 +8,7 @@ Nenhum modelo desta crew lê imagem, então "olha o print" não é verificação
 
 | Item | Por quê |
 |---|---|
-| Windows | o `--shot` captura via `user32` + `System.Drawing` em PowerShell. `--diff` e `--probe` são TypeScript puro: rodam em qualquer sistema, sobre PNG de 8 bits sem entrelaçamento, que é o que a captura produz. PNG de 16 bits ou entrelaçado é recusado com o motivo na mensagem, não lido pela metade |
+| Windows | o `--shot` captura via `user32` + GDI por `bun:ffi`; o PowerShell só abre ou reaproveita o processo. `--diff` e `--probe` são TypeScript puro: rodam em qualquer sistema, sobre PNG de 8 bits sem entrelaçamento, que é o que a captura produz. PNG de 16 bits ou entrelaçado é recusado com o motivo na mensagem, não lido pela metade |
 | Bun | os outros scripts de `scripts/` já rodam em Bun |
 | Binário de debug | `cargo build -p tsuro` (sai em `target/debug/TsuruPDF.exe`). Sem ele o script imprime exatamente esse comando em vez de falhar por dentro |
 | Pdfium no `PATH` | o app não abre a fixture sem a biblioteca; sem ela a janela abre num estado de erro |
@@ -24,6 +24,7 @@ bun scripts/verify-toolbar.ts --probe 28,24,512,400          # cor de cada ponto
 - `--shot` sem argumento grava em `.verify/shot.png` e anota o caminho em `.verify/last-shot`.
 - `--diff` aceita `--tolerance N` (canal máximo que ainda conta como igual). O padrão é `0`: duas capturas da janela parada saem **idênticas byte a byte** `[medido]`, então qualquer diferença é mudança de verdade, não ruído.
 - `--probe` mede o shot mais recente; `--from arquivo.png` aponta para outro.
+- `--key` usa as teclas do app: `pgdn`/`pgup` viram PageDown/PageUp (o `Nav` da sessão); `down`/`up` são as setas e não navegam.
 
 Saída do `--diff`, com o exemplo da §5:
 
@@ -56,7 +57,7 @@ O que o script faz na captura, e que não se reescreve sem perder a medida:
 
 - reaproveita a janela aberta ou abre `public/samples/guia-folio.pdf` numa instância nova;
 - `AttachThreadInput` antes de `SetForegroundWindow`, senão as teclas não chegam ao app nas provas seguintes;
-- `SetWindowPos` com `HWND_TOPMOST` antes do `CopyFromScreen`. O terminal que roda o comando fica na frente; sem subir a janela, o recorte pega o terminal, e `SetForegroundWindow` sozinho é recusado para quem não é o processo ativo;
+- `SetWindowPos` com `HWND_TOPMOST` antes do `BitBlt` da captura. O terminal que roda o comando fica na frente; sem subir a janela, o recorte pega o terminal, e `SetForegroundWindow` sozinho é recusado para quem não é o processo ativo;
 - `GetClientRect` + `ClientToScreen`, nunca `GetWindowRect`, que inclui title bar e sombra e corta a barra;
 - espera a área cliente ter tamanho: o handle da janela aparece antes do primeiro frame e o `GetClientRect` responde `0x0` por um instante;
 - devolve a janela à ordem Z normal ao terminar.
@@ -91,3 +92,9 @@ Prova que fechou a CLA-73, nesta máquina, com a janela de 1024×768 do binário
 5. Repetindo o passo 2 a partir do mesmo estado, sai o mesmo `diff 180667 px` com as mesmas 11 caixas — a medida é reprodutível, não uma foto de um instante sortudo.
 
 Hover também aparece na medida, mas não como prova: com a janela ativa, o ponteiro sobre o botão Início acusou `2733 px` confinados a `(0,12)-(56,86)` (o botão e o tooltip dele) e o `--probe 28,24` deu `#84A6A2` no repouso contra `#7B9F9B` no hover. Só que cada comando novo traz o terminal de volta para a frente, então o hover some entre uma captura e outra. Para provar estado de ponteiro, dirija o app num único script que clique e capture sem devolver o foco ao terminal.
+
+## 6. Por que a bancada não compila C# em runtime
+
+A captura precisa chamar `user32` (`SetWindowPos`, `GetClientRect`, `ClientToScreen`, `keybd_event`). Durante muito tempo isso foi feito com `Add-Type -TypeDefinition`: o Roslyn compilava o C# a cada `--shot` e deixava uma DLL descartável de nome aleatório no `%TEMP%`. O heurístico do Avira marcava essa DLL como `TR/W32.MalwareX` e mostrava "Ameaça bloqueada" a cada captura; o log do Avira registra `Malware detected event` com o caminho da DLL no TEMP no mesmo segundo do `Add-Type`.
+
+Hoje as mesmas chamadas vão por `bun:ffi` (user32 + GDI) e o PNG é codificado em TypeScript. O PowerShell que resta só abre ou reaproveita o processo (`Get-Process`, `Start-Process`, `MainWindowHandle`) e não carrega nem compila assembly. Não reintroduza `Add-Type -TypeDefinition` aqui: `grep -rn 'Add-Type -TypeDefinition' scripts/` tem que continuar vazio.
