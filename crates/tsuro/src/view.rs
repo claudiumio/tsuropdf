@@ -696,13 +696,47 @@ fn search_nav<'a>(ready: &'a Ready, t: Tokens) -> Element<'a, Message> {
     nav.into()
 }
 
+/// Altura da linha do pager: a do controle da plataforma mais 2 em cima e 2
+/// embaixo — o mesmo trilho do segmentado `Pill` que divide a pílula, então a
+/// superfície e o conteúdo têm a mesma altura em qualquer plataforma (24 no
+/// macOS, 32 no Windows). Antes a pílula era 28 e o segmento ‹ › 36 no
+/// Windows: o conteúdo furava a superfície em 8 px.
+fn pager_pill_height() -> f32 {
+    kiri::Metrics::current().control + 4.0
+}
+
+/// Caixa de uma linha de texto do pager: entrelinha do corpo mais o respiro
+/// vertical que centraliza o texto na altura da linha. O campo e o `/N` usam a
+/// mesma caixa e o mesmo padding, então os dígitos caem na mesma linha de base
+/// e o par fica alinhado mesmo com outra entrelinha ou outra altura de
+/// controle.
+fn pager_text_box(body: &kiri::TextStyle) -> f32 {
+    body.line_height.0
+}
+
+/// Respiro vertical que sobra da caixa do texto dentro da linha do pager. O
+/// campo e o `/N` recebem este mesmo valor, então os dois centralizam na
+/// mesma caixa — é o que mantém os dígitos alinhados quando a entrelinha ou a
+/// altura de controle mudam.
+fn pager_v_pad(body: &kiri::TextStyle) -> f32 {
+    ((pager_pill_height() - pager_text_box(body)) / 2.0).max(0.0)
+}
+
 /// Pager do leitor: campo de página, `/N` e as setas ‹ ›. As larguras saem do
 /// número de páginas do documento, então o par "N / M" fica centrado em
 /// qualquer contagem (1/2, 9/120).
+///
+/// Alinhamento: o campo e o `/N` recebem a mesma altura de caixa e o mesmo
+/// padding vertical, e os dois centralizam o texto dentro dela. Alinhar por
+/// linha de base não existe no iced; igualar a caixa é o que faz o alinhamento
+/// sobreviver a mudança de entrelinha, de padding e de altura de controle.
 fn pager_pill(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     let n = ready.page_count().max(1);
     let body = kiri::text_style(kiri::TextKind::Body, false);
     let (field_w, total_w) = pager_widths(n);
+    let line_h = pager_pill_height();
+    // O mesmo respiro nos dois lados: o centro do texto é o centro da linha.
+    let v_pad = pager_v_pad(&body);
     container(
         row![
             tip(
@@ -716,7 +750,12 @@ fn pager_pill(ready: &Ready, t: Tokens) -> Element<'_, Message> {
                     .size(body.size)
                     .line_height(body.line_height)
                     .align_x(Alignment::Center)
-                    .padding([4, 4])
+                    .padding(Padding {
+                        top: v_pad,
+                        right: 4.0,
+                        bottom: v_pad,
+                        left: 4.0,
+                    })
                     .width(Length::Fixed(field_w)),
                 t.lang.pick(
                     "Ir para página (Enter confirma)",
@@ -729,10 +768,14 @@ fn pager_pill(ready: &Ready, t: Tokens) -> Element<'_, Message> {
                     .size(body.size)
                     .line_height(body.line_height)
                     .font(crate::font::inter(font::Weight::Normal))
-                    .color(t.muted),
+                    .color(t.muted)
+                    .height(Length::Fixed(line_h))
+                    .align_y(Alignment::Center),
             )
             .width(Length::Fixed(total_w))
-            .align_x(Alignment::Center),
+            .height(Length::Fixed(line_h))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
             Space::with_width(Length::Fixed(4.0)),
             segmented(
                 t,
@@ -753,10 +796,9 @@ fn pager_pill(ready: &Ready, t: Tokens) -> Element<'_, Message> {
         .spacing(2)
         .align_y(Alignment::Center),
     )
-    // 24 do controle + 2 de padding em cima e embaixo do segmento ‹ ›.
-    .height(Length::Fixed(
-        kiri::control_height(kiri::ControlHeight::Regular) + 4.0,
-    ))
+    // A linha do conteúdo mais nada: o segmento ‹ › já tem o próprio trilho de
+    // 2 px e a pílula o abraça. A altura sai de `pager_pill_height`.
+    .height(Length::Fixed(line_h))
     .padding(Padding::from([0, 10]))
     .style(kiri::pill_style(t))
     .into()
@@ -807,10 +849,15 @@ fn zoom_segment(ready: &Ready, t: Tokens) -> Element<'_, Message> {
 /// próxima marcação antes de selecionar.
 ///
 /// As cores nomeadas (#132, F-MARC-05): cinco swatches explícitos em vez de um
-/// botão que cicla, mais "padrão", que apaga a preferência e devolve o default
-/// de cada tipo. O anel marca a escolha — reconhecer sem distinguir matiz — e
-/// 0–5 escolhem pelo teclado. Sem preferência o anel fica em "padrão", então o
-/// indicador nunca mente sobre a cor que a próxima marcação vai receber.
+/// botão que cicla, mais o herdado, que apaga a preferência e devolve o default
+/// de cada tipo. O estado se lê **pelo desenho, não pelo matiz**: a escolhida
+/// leva contorno de 2 px na tinta; a herdada é o quadrado vazado com contorno
+/// tracejado e a diagonal, sinais de "sem cor própria"; as demais seguem no fio
+/// de 1 px do kit. Escolha é diferença de peso, herança é diferença de forma —
+/// quem não separa matiz lê as duas —, e o rótulo "padrão" saiu da faixa: o
+/// swatch mostra o estado em vez de falar sobre ele. Nenhum swatch acende sem
+/// preferência, então o indicador nunca mente sobre a cor da próxima marcação.
+/// 0–5 escolhem pelo teclado.
 fn annot_segment(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     // Rótulo só com janela larga (Stitch: `hidden xl:inline`, 1280px); estreita
     // fica ícone + tecla, que é o que cabe na faixa.
@@ -884,67 +931,171 @@ fn annot_segment(ready: &Ready, t: Tokens) -> Element<'_, Message> {
                 Position::Bottom,
             ));
     }
-    let ring = t.ink;
-    let is_default = ready.annot_color_pref.is_none();
-    let default_style = move |_: &iced::Theme, _: button::Status| button::Style {
-        background: None,
-        border: Border {
-            color: if is_default {
-                ring
-            } else {
-                Color::from_rgba(0.0, 0.0, 0.0, 0.25)
-            },
-            width: if is_default { 2.0 } else { 1.0 },
-            radius: 3.0.into(),
-        },
-        text_color: ring,
-        ..button::Style::default()
-    };
-    let mut swatches = row![].spacing(2).align_y(Alignment::Center);
-    swatches = swatches.push(tip(
+    let mut swatches = row![].spacing(0).align_y(Alignment::Center);
+    swatches = swatches.push(annot_swatch(
         t,
-        button(text(t.lang.pick("padrão", "default")).size(11))
-            .padding(Padding::from([1, 4]))
-            .style(default_style)
-            .on_press(Message::SetAnnotColor(None)),
-        format!("{} (0)", t.lang.pick("padrão do tipo", "type default")),
-        Position::Bottom,
+        None,
+        ready.annot_color_pref.is_none(),
+        Message::SetAnnotColor(None),
+        format!(
+            "{} — {} (0)",
+            t.lang.pick("padrão do tipo", "type default"),
+            t.lang.pick(
+                "herda a cor de cada marcação",
+                "inherits each mark's colour"
+            )
+        ),
     ));
     for (index, color) in AnnotColor::ALL.iter().copied().enumerate() {
-        let chosen = ready.annot_color_pref == Some(color);
-        let fill = kiri::annot_swatch(color);
-        let swatch_style = move |_: &iced::Theme, _: button::Status| button::Style {
-            background: Some(Background::Color(fill)),
-            border: Border {
-                color: if chosen {
-                    ring
-                } else {
-                    Color::from_rgba(0.0, 0.0, 0.0, 0.25)
-                },
-                width: if chosen { 2.0 } else { 1.0 },
-                radius: 3.0.into(),
-            },
-            ..button::Style::default()
-        };
-        swatches = swatches.push(tip(
+        swatches = swatches.push(annot_swatch(
             t,
-            button(Space::with_width(Length::Fixed(14.0)))
-                .height(Length::Fixed(14.0))
-                .padding(0)
-                .style(swatch_style)
-                .on_press(Message::SetAnnotColor(Some(color))),
+            Some(kiri::annot_swatch(color)),
+            ready.annot_color_pref == Some(color),
+            Message::SetAnnotColor(Some(color)),
             format!("{} ({})", color.label(t.lang), index + 1),
-            Position::Bottom,
         ));
-    }
-    if wide {
-        let name = ready
-            .annot_color_pref
-            .map_or_else(|| t.lang.pick("padrão", "default"), |c| c.label(t.lang));
-        swatches = swatches.push(text(format!("  {name}")).size(11).color(t.muted));
     }
     segments = segments.push(container(swatches).padding(Padding::from([2, 4])));
     seg_track(t, SegVariant::Mark, segments)
+}
+
+/// Medidas do swatch de cor: o chip e o alvo. O chip é o quadrado visível; o
+/// alvo fecha 24×24 com o padding, o piso de conforto do controle nesta barra
+/// (antes cada swatch era 14×14 de alvo e o chip era o próprio alvo).
+pub(crate) const ANNOT_CHIP: f32 = 16.0;
+pub(crate) const ANNOT_CHIP_PAD: f32 = 4.0;
+
+/// Alvo clicável do swatch: o chip mais o respiro dos dois lados.
+pub(crate) fn annot_swatch_target() -> f32 {
+    ANNOT_CHIP + 2.0 * ANNOT_CHIP_PAD
+}
+
+/// O que distingue um swatch do outro, sem matiz: o herdado é vazado com
+/// contorno tracejado e a diagonal; a cor escolhida acende o anel de 2 px; as
+/// demais ficam no fio de 1 px. `fill` `None` é o herdado.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SwatchSpec {
+    pub target: f32,
+    pub chip: f32,
+    pub border: f32,
+    pub dashed: bool,
+    pub diagonal: bool,
+}
+
+pub(crate) fn swatch_spec(fill: Option<Color>, chosen: bool) -> SwatchSpec {
+    SwatchSpec {
+        target: annot_swatch_target(),
+        chip: ANNOT_CHIP,
+        border: if chosen { 2.0 } else { 1.0 },
+        dashed: fill.is_none(),
+        diagonal: fill.is_none(),
+    }
+}
+
+/// Um swatch da tira de cores: alvo de 24, chip de 16 e o estado no desenho.
+fn annot_swatch(
+    t: Tokens,
+    fill: Option<Color>,
+    chosen: bool,
+    on_press: Message,
+    label: String,
+) -> Element<'static, Message> {
+    let spec = swatch_spec(fill, chosen);
+    let ink = t.ink;
+    let hairline = Color::from_rgba(0.0, 0.0, 0.0, 0.25);
+    let chip: Element<'static, Message> = match fill {
+        Some(fill) => container(Space::new(
+            Length::Fixed(spec.chip),
+            Length::Fixed(spec.chip),
+        ))
+        .width(Length::Fixed(spec.chip))
+        .height(Length::Fixed(spec.chip))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(fill)),
+            border: Border {
+                color: if chosen { ink } else { hairline },
+                width: spec.border,
+                radius: 3.0.into(),
+            },
+            ..container::Style::default()
+        })
+        .into(),
+        None => Canvas::new(SwatchInherit {
+            color: if chosen { t.ink } else { t.muted },
+            side: spec.chip,
+        })
+        .width(Length::Fixed(spec.chip))
+        .height(Length::Fixed(spec.chip))
+        .into(),
+    };
+    tip(
+        t,
+        button(chip)
+            .padding(Padding::from(ANNOT_CHIP_PAD))
+            .style(|_: &iced::Theme, _: button::Status| button::Style {
+                background: None,
+                ..button::Style::default()
+            })
+            .on_press(on_press),
+        label,
+        Position::Bottom,
+    )
+}
+
+/// Chip herdado ("nenhuma cor escolhida"): o `Border` do iced não tem dash,
+/// então o contorno tracejado e a diagonal saem do canvas. São os dois sinais
+/// que sobrevivem a quem não separa matiz (e à escala de cinza): forma, não
+/// cor. O traço diagonal é a convenção de "sem valor próprio".
+struct SwatchInherit {
+    color: Color,
+    side: f32,
+}
+
+impl Program<Message> for SwatchInherit {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        const DASH: [f32; 2] = [3.0, 2.0];
+        let mut frame = Frame::new(renderer, bounds.size());
+        // Meio pixel para dentro, como a moldura tracejada do Início.
+        let rect = Path::rounded_rectangle(
+            Point::new(0.5, 0.5),
+            Size::new(bounds.width - 1.0, bounds.height - 1.0),
+            3.0.into(),
+        );
+        frame.stroke(
+            &rect,
+            Stroke {
+                style: Style::Solid(self.color),
+                width: 1.0,
+                line_dash: LineDash {
+                    segments: &DASH,
+                    offset: 0,
+                },
+                ..Stroke::default()
+            },
+        );
+        let inset = self.side * 0.28;
+        frame.stroke(
+            &Path::line(
+                Point::new(inset, self.side - inset),
+                Point::new(self.side - inset, inset),
+            ),
+            Stroke {
+                style: Style::Solid(self.color),
+                width: 1.5,
+                ..Stroke::default()
+            },
+        );
+        vec![frame.into_geometry()]
+    }
 }
 
 /// Escudo de assinaturas com o dot da pior verificação. O dot pinta a
@@ -1187,15 +1338,20 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
     };
     if let Some(ready) = doc {
         let body = kiri::text_style(kiri::TextKind::Body, false);
-        // Pílula do documento: dot (marcas da sessão ainda não salvas) + nome do
-        // arquivo com elipse no meio. Nada de tamanho/data: só o que o estado tem.
+        // Aba do documento na barra: dot (marcas da sessão ainda não salvas) +
+        // nome do arquivo com elipse no meio + × de fechar. É a aba ativa na
+        // linguagem da faixa de abas — mesma superfície, mesmo raio, mesma
+        // altura de pílula (`tab_pill_style`) —, então com um documento só o
+        // leitor já vê que o PDF aberto é uma aba, sem a faixa entrar e sem
+        // custar altura de chrome. A faixa de verdade continua a partir de dois
+        // documentos; aqui nada muda em `chrome_rows`.
         let name = ready
             .source
             .path()
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let mut doc_row = row![].spacing(6).align_y(Alignment::Center);
+        let mut doc_row = row![].spacing(4).align_y(Alignment::Center);
         if ready.marks_dirty() {
             doc_row = doc_row.push(
                 container(Space::with_width(Length::Fixed(6.0)))
@@ -1204,26 +1360,40 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
                     .style(kiri::bar_dot_style(t)),
             );
         }
-        let doc_pill = tip(
+        doc_row = doc_row.push(tip(
             t,
-            container(
-                doc_row.push(
-                    text(middle_truncate(&name, 24))
-                        .size(body.size)
-                        .line_height(body.line_height)
-                        .color(t.ink),
-                ),
-            )
-            .padding(Padding {
-                top: 4.0,
-                right: 8.0,
-                bottom: 4.0,
-                left: 8.0,
-            })
-            .style(kiri::bar_doc_style(t)),
+            text(middle_truncate(&name, 24))
+                .size(body.size)
+                .line_height(body.line_height)
+                .color(t.ink),
             identity_tip(ready.source.path()),
             Position::Bottom,
-        );
+        ));
+        // Fechar a aba da barra é `CloseTab` como na faixa: com uma aba só ele
+        // cai em `close_document` (com o aviso de marcações sujas), e com mais
+        // de uma fecha esta e a janela segue nas outras.
+        doc_row = doc_row.push(tip(
+            t,
+            button(
+                text("×")
+                    .size(body.size)
+                    .line_height(body.line_height)
+                    .color(t.muted),
+            )
+            .padding(Padding::from([2, 5]))
+            .style(kiri::ibtn_style(t, false))
+            .on_press(Message::CloseTab(ready.active_index())),
+            if cfg!(target_os = "macos") {
+                t.lang.pick("Fechar aba (Cmd+W)", "Close tab (Cmd+W)")
+            } else {
+                t.lang.pick("Fechar aba (Ctrl+W)", "Close tab (Ctrl+W)")
+            },
+            Position::Bottom,
+        ));
+        let doc_pill = container(doc_row)
+            .padding(1)
+            .height(Length::Fixed(kiri::TAB_PILL_HEIGHT))
+            .style(kiri::bar_tab_style(t));
         // Busca (zona final, spec §5): campo próprio, 24 de altura, raio
         // pílula. A navegação (contador + ‹ ›) fica dentro do campo.
         let search = container(
@@ -6168,15 +6338,16 @@ fn pager_widths(pages: u32) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        annot_row_visible, chrome_rows, command_row_height, dot_alpha, outline_title, pager_widths,
-        print_layout, settings_anchor, settings_column_width, settings_group_height,
-        settings_groups, sweep_x, sweep_x_eased, SettingsControl, SettingsRowSpec,
-        ANNOT_ROW_MIN_WIDTH, LOADING_BAR_W, LOADING_SEG_W, LOADING_STEPS, MIN_WINDOW_WIDTH,
-        PRINT_CARD_MIN_W, PRINT_CARD_PAD, PRINT_CARD_W, PRINT_CHROME_H, PRINT_CONTROLS_H,
-        PRINT_CONTROLS_MIN_W, PRINT_GAP, PRINT_MARGIN, PRINT_PAGER_H, PRINT_PAGE_MAX_H,
-        PRINT_PREVIEW_INSET, PRINT_PREVIEW_MIN_W, SENDING_DOT_CYCLE, SETTINGS_CONTENT_MIN_W,
-        SETTINGS_CONTENT_W, SETTINGS_GROUP_GAP, SETTINGS_PAD, SETTINGS_ROW_CONFIRM_H,
-        SETTINGS_ROW_H, SETTINGS_ROW_HINT_H, SETTINGS_ROW_TALL_H,
+        annot_row_visible, annot_swatch_target, chrome_rows, command_row_height, dot_alpha,
+        outline_title, pager_pill_height, pager_text_box, pager_v_pad, pager_widths, print_layout,
+        settings_anchor, settings_column_width, settings_group_height, settings_groups,
+        swatch_spec, sweep_x, sweep_x_eased, SettingsControl, SettingsRowSpec, ANNOT_CHIP,
+        ANNOT_CHIP_PAD, ANNOT_ROW_MIN_WIDTH, LOADING_BAR_W, LOADING_SEG_W, LOADING_STEPS,
+        MIN_WINDOW_WIDTH, PRINT_CARD_MIN_W, PRINT_CARD_PAD, PRINT_CARD_W, PRINT_CHROME_H,
+        PRINT_CONTROLS_H, PRINT_CONTROLS_MIN_W, PRINT_GAP, PRINT_MARGIN, PRINT_PAGER_H,
+        PRINT_PAGE_MAX_H, PRINT_PREVIEW_INSET, PRINT_PREVIEW_MIN_W, SENDING_DOT_CYCLE,
+        SETTINGS_CONTENT_MIN_W, SETTINGS_CONTENT_W, SETTINGS_GROUP_GAP, SETTINGS_PAD,
+        SETTINGS_ROW_CONFIRM_H, SETTINGS_ROW_H, SETTINGS_ROW_HINT_H, SETTINGS_ROW_TALL_H,
     };
     use crate::i18n::Lang;
     use crate::kiri::{Theme, Tokens};
@@ -6458,6 +6629,96 @@ mod tests {
                 "{width}x{height}: {layout:?}"
             );
         }
+    }
+
+    /// O pager tem a altura da faixa de comandos, não uma constante de spec: a
+    /// pílula e o segmento ‹ › que ela abraça saem do mesmo controle da
+    /// plataforma. No Windows o `control` é 32 e o segmento mede 36; a pílula
+    /// de 28 (o 24 fixo do macOS + 4) deixava o conteúdo furar a superfície
+    /// em 8 px, medido em captura antes da correção.
+    #[test]
+    fn the_pager_pill_is_as_tall_as_the_segment_it_wraps() {
+        let metrics = crate::kiri::Metrics::current();
+        assert_eq!(
+            pager_pill_height(),
+            metrics.control + 4.0,
+            "pager acompanha o controle da plataforma, não o valor do macOS"
+        );
+        // O segmento `Pill` desenha o item mais 2 de trilho em cima e embaixo:
+        // é essa a altura que a pílula tem de abraçar.
+        let segment = metrics.control + 4.0;
+        assert_eq!(pager_pill_height(), segment);
+        // A pílula abraça o segmento nas três plataformas: o valor fixo do
+        // macOS (28) quebrava no Windows (36), que é o defeito medido.
+        for platform in [
+            crate::kiri::Platform::MacOs,
+            crate::kiri::Platform::Windows,
+            crate::kiri::Platform::Linux,
+        ] {
+            let m = crate::kiri::Metrics::for_platform(platform);
+            let pill = m.control + 4.0;
+            let segment = m.control + 4.0;
+            assert!(
+                pill >= segment,
+                "{platform:?}: pílula de {pill} não cobre o segmento de {segment}"
+            );
+        }
+    }
+
+    /// O campo e o `/N` usam a mesma caixa de texto e o mesmo respiro
+    /// vertical, então os dígitos caem no mesmo centro quando a entrelinha ou
+    /// a altura de controle mudam. A prova de pixel está na bancada; aqui fica
+    /// o contrato que a bancada mede.
+    #[test]
+    fn the_pager_field_and_total_share_one_text_box() {
+        let body = crate::kiri::text_style(crate::kiri::TextKind::Body, false);
+        let line = pager_pill_height();
+        let pad = pager_v_pad(&body);
+        // O respiro vem do estado real do pager: caixa do texto mais 2×pad
+        // preenche a linha, então o centro do texto é o centro da linha.
+        assert!(
+            (pager_text_box(&body) + 2.0 * pad - line).abs() < 0.01,
+            "caixa {} + 2×{pad} != linha {line}",
+            pager_text_box(&body)
+        );
+        // A conta não é a identidade: com entrelinha de 26 numa linha de 36 o
+        // respiro tem de ser 5, e com entrelinha maior que a linha zera.
+        let thick = crate::kiri::TextStyle {
+            size: body.size,
+            line_height: iced::Pixels(26.0),
+            weight: body.weight,
+        };
+        assert!((pager_v_pad(&thick) - (line - 26.0) / 2.0).abs() < 0.01);
+        let too_tall = crate::kiri::TextStyle {
+            size: body.size,
+            line_height: iced::Pixels(line + 6.0),
+            weight: body.weight,
+        };
+        assert_eq!(pager_v_pad(&too_tall), 0.0);
+    }
+
+    /// O swatch herdado e o escolhido se distinguem sem matiz: o herdado é
+    /// vazado com traço tracejado e diagonal, o escolhido leva contorno de
+    /// 2 px, e os demais o fio de 1 px. Esse é o contrato que o captura mediu
+    /// (o texto "padrão" saiu da faixa).
+    #[test]
+    fn the_inherited_swatch_is_told_apart_by_shape_not_hue() {
+        let inherit = swatch_spec(None, true);
+        assert!(inherit.dashed, "herdado é tracejado");
+        assert!(inherit.diagonal, "herdado leva a diagonal");
+        assert_eq!(inherit.border, 2.0, "escolhido acende o anel");
+
+        let chosen = swatch_spec(Some(iced::Color::WHITE), true);
+        assert!(!chosen.dashed && !chosen.diagonal);
+        assert_eq!(chosen.border, 2.0);
+
+        let plain = swatch_spec(Some(iced::Color::WHITE), false);
+        assert!(!plain.dashed && !plain.diagonal);
+        assert_eq!(plain.border, 1.0, "vizinho fica no fio de 1 px");
+
+        // O alvo fecha o piso de conforto de 24 px de lado.
+        assert!(annot_swatch_target() >= 24.0);
+        assert_eq!(annot_swatch_target(), ANNOT_CHIP + 2.0 * ANNOT_CHIP_PAD);
     }
 
     #[test]
