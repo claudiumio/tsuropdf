@@ -29,7 +29,8 @@ use crate::session::{
 };
 use crate::ui::button::Tone;
 use crate::ui::segmented::{
-    segmented, track as seg_track, Item as SegmentItem, Variant as SegVariant, Width as SegWidth,
+    self as segmented, segmented, track as seg_track, Item as SegmentItem, Variant as SegVariant,
+    Width as SegWidth,
 };
 use crate::ui::tooltip::{tip, Position};
 
@@ -696,20 +697,31 @@ fn search_nav<'a>(ready: &'a Ready, t: Tokens) -> Element<'a, Message> {
     nav.into()
 }
 
-/// Altura da linha do pager: a do controle da plataforma mais 2 em cima e 2
-/// embaixo — o mesmo trilho do segmentado `Pill` que divide a pílula, então a
-/// superfície e o conteúdo têm a mesma altura em qualquer plataforma (24 no
-/// macOS, 32 no Windows). Antes a pílula era 28 e o segmento ‹ › 36 no
-/// Windows: o conteúdo furava a superfície em 8 px.
-fn pager_pill_height() -> f32 {
-    kiri::Metrics::current().control + 4.0
+/// Altura do trilho do segmentado `Pill` que divide a pílula do pager: o item
+/// mais o padding do trilho em cima e embaixo. É a fonte única do `+4` (o
+/// `spec.track_padding`), e no Windows o item é 32, então a altura é 36.
+fn pager_segment_track(metrics: kiri::Metrics) -> f32 {
+    let spec = segmented::spec(SegVariant::Pill, crate::ui::Size::Regular, metrics);
+    spec.item + 2.0 * spec.track_padding
 }
 
-/// Caixa de uma linha de texto do pager: entrelinha do corpo mais o respiro
-/// vertical que centraliza o texto na altura da linha. O campo e o `/N` usam a
-/// mesma caixa e o mesmo padding, então os dígitos caem na mesma linha de base
-/// e o par fica alinhado mesmo com outra entrelinha ou outra altura de
-/// controle.
+/// Altura da pílula para as métricas dadas. Público ao crate para o teste
+/// conseguir perguntar pelas três plataformas sem depender da que roda o CI.
+pub(crate) fn pager_pill_height_for(metrics: kiri::Metrics) -> f32 {
+    pager_segment_track(metrics)
+}
+
+/// Altura da linha do pager: a do trilho do segmento que ela abraça, para a
+/// superfície e o conteúdo terem a mesma altura em qualquer plataforma. Antes
+/// a pílula era 28 fixos e o conteúdo furava em 8 px no Windows.
+fn pager_pill_height() -> f32 {
+    pager_pill_height_for(kiri::Metrics::current())
+}
+
+/// Altura de uma linha de texto do pager: a entrelinha do corpo, em px, e nada
+/// mais. O campo e o `/N` recebem esta altura e o respiro de `pager_v_pad`
+/// em cima e embaixo, então os dois centralizam o texto na mesma caixa e os
+/// dígitos caem no mesmo centro.
 fn pager_text_box(body: &kiri::TextStyle) -> f32 {
     body.line_height.0
 }
@@ -970,6 +982,13 @@ pub(crate) fn annot_swatch_target() -> f32 {
     ANNOT_CHIP + 2.0 * ANNOT_CHIP_PAD
 }
 
+/// Camadas do desenho do swatch herdado, em bits. É o contrato entre o estilo
+/// e o canvas: o `SwatchInherit` só desenha a camada que está no bit, então um
+/// teste que leia este campo mede o que sai na tela — não um campo paralelo que
+/// ninguém consome.
+pub(crate) const INHERIT_OUTLINE: u8 = 1 << 0;
+pub(crate) const INHERIT_DIAGONAL: u8 = 1 << 1;
+
 /// O que distingue um swatch do outro, sem matiz: o herdado é vazado com
 /// contorno tracejado e a diagonal; a cor escolhida acende o anel de 2 px; as
 /// demais ficam no fio de 1 px. `fill` `None` é o herdado.
@@ -978,8 +997,8 @@ pub(crate) struct SwatchSpec {
     pub target: f32,
     pub chip: f32,
     pub border: f32,
-    pub dashed: bool,
-    pub diagonal: bool,
+    /// Camadas do canvas do herdado (`INHERIT_*`); vazio nos coloridos.
+    pub layers: u8,
 }
 
 pub(crate) fn swatch_spec(fill: Option<Color>, chosen: bool) -> SwatchSpec {
@@ -987,8 +1006,11 @@ pub(crate) fn swatch_spec(fill: Option<Color>, chosen: bool) -> SwatchSpec {
         target: annot_swatch_target(),
         chip: ANNOT_CHIP,
         border: if chosen { 2.0 } else { 1.0 },
-        dashed: fill.is_none(),
-        diagonal: fill.is_none(),
+        layers: if fill.is_none() {
+            INHERIT_OUTLINE | INHERIT_DIAGONAL
+        } else {
+            0
+        },
     }
 }
 
@@ -1023,6 +1045,7 @@ fn annot_swatch(
         None => Canvas::new(SwatchInherit {
             color: if chosen { t.ink } else { t.muted },
             side: spec.chip,
+            layers: spec.layers,
         })
         .width(Length::Fixed(spec.chip))
         .height(Length::Fixed(spec.chip))
@@ -1046,9 +1069,66 @@ fn annot_swatch(
 /// então o contorno tracejado e a diagonal saem do canvas. São os dois sinais
 /// que sobrevivem a quem não separa matiz (e à escala de cinza): forma, não
 /// cor. O traço diagonal é a convenção de "sem valor próprio".
+///
+/// `layers` vem de [`SwatchSpec::layers`] e é a única entrada do desenho:
+/// tirar um bit tira o traço da tela.
 struct SwatchInherit {
     color: Color,
     side: f32,
+    layers: u8,
+}
+
+impl SwatchInherit {
+    /// Uma camada, já decidida. O `draw` monta a lista por `strokes()` e não
+    /// por `if` inline, para o teste medir o mesmo que a tela desenha.
+    fn stroke_outline(&self) -> Option<(Path, Stroke<'_>)> {
+        let dash: &'static [f32] = &[3.0, 2.0];
+        Some((
+            // Meio pixel para dentro, como a moldura tracejada do Início.
+            Path::rounded_rectangle(
+                Point::new(0.5, 0.5),
+                Size::new(self.side - 1.0, self.side - 1.0),
+                3.0.into(),
+            ),
+            Stroke {
+                style: Style::Solid(self.color),
+                width: 1.0,
+                line_dash: LineDash {
+                    segments: dash,
+                    offset: 0,
+                },
+                ..Stroke::default()
+            },
+        ))
+    }
+
+    fn stroke_diagonal(&self) -> Option<(Path, Stroke<'_>)> {
+        let inset = self.side * 0.28;
+        Some((
+            Path::line(
+                Point::new(inset, self.side - inset),
+                Point::new(self.side - inset, inset),
+            ),
+            Stroke {
+                style: Style::Solid(self.color),
+                width: 1.5,
+                ..Stroke::default()
+            },
+        ))
+    }
+
+    /// As camadas que a tela desenha, na ordem. É a única leitura de
+    /// `self.layers` no desenho: mutar um `if` daqui muda este resultado.
+    fn strokes(&self) -> Vec<(Path, Stroke<'_>)> {
+        let mut out = Vec::new();
+        if self.layers & INHERIT_OUTLINE != 0 {
+            out.extend(self.stroke_outline());
+        }
+        if self.layers & INHERIT_DIAGONAL != 0 {
+            out.extend(self.stroke_diagonal());
+        }
+        out
+    }
 }
 
 impl Program<Message> for SwatchInherit {
@@ -1062,38 +1142,10 @@ impl Program<Message> for SwatchInherit {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        const DASH: [f32; 2] = [3.0, 2.0];
         let mut frame = Frame::new(renderer, bounds.size());
-        // Meio pixel para dentro, como a moldura tracejada do Início.
-        let rect = Path::rounded_rectangle(
-            Point::new(0.5, 0.5),
-            Size::new(bounds.width - 1.0, bounds.height - 1.0),
-            3.0.into(),
-        );
-        frame.stroke(
-            &rect,
-            Stroke {
-                style: Style::Solid(self.color),
-                width: 1.0,
-                line_dash: LineDash {
-                    segments: &DASH,
-                    offset: 0,
-                },
-                ..Stroke::default()
-            },
-        );
-        let inset = self.side * 0.28;
-        frame.stroke(
-            &Path::line(
-                Point::new(inset, self.side - inset),
-                Point::new(self.side - inset, inset),
-            ),
-            Stroke {
-                style: Style::Solid(self.color),
-                width: 1.5,
-                ..Stroke::default()
-            },
-        );
+        for (path, stroke) in self.strokes() {
+            frame.stroke(&path, stroke);
+        }
         vec![frame.into_geometry()]
     }
 }
@@ -6341,13 +6393,14 @@ mod tests {
         annot_row_visible, annot_swatch_target, chrome_rows, command_row_height, dot_alpha,
         outline_title, pager_pill_height, pager_text_box, pager_v_pad, pager_widths, print_layout,
         settings_anchor, settings_column_width, settings_group_height, settings_groups,
-        swatch_spec, sweep_x, sweep_x_eased, SettingsControl, SettingsRowSpec, ANNOT_CHIP,
-        ANNOT_CHIP_PAD, ANNOT_ROW_MIN_WIDTH, LOADING_BAR_W, LOADING_SEG_W, LOADING_STEPS,
-        MIN_WINDOW_WIDTH, PRINT_CARD_MIN_W, PRINT_CARD_PAD, PRINT_CARD_W, PRINT_CHROME_H,
-        PRINT_CONTROLS_H, PRINT_CONTROLS_MIN_W, PRINT_GAP, PRINT_MARGIN, PRINT_PAGER_H,
-        PRINT_PAGE_MAX_H, PRINT_PREVIEW_INSET, PRINT_PREVIEW_MIN_W, SENDING_DOT_CYCLE,
-        SETTINGS_CONTENT_MIN_W, SETTINGS_CONTENT_W, SETTINGS_GROUP_GAP, SETTINGS_PAD,
-        SETTINGS_ROW_CONFIRM_H, SETTINGS_ROW_H, SETTINGS_ROW_HINT_H, SETTINGS_ROW_TALL_H,
+        swatch_spec, sweep_x, sweep_x_eased, SettingsControl, SettingsRowSpec, SwatchInherit,
+        ANNOT_CHIP, ANNOT_CHIP_PAD, ANNOT_ROW_MIN_WIDTH, INHERIT_DIAGONAL, INHERIT_OUTLINE,
+        LOADING_BAR_W, LOADING_SEG_W, LOADING_STEPS, MIN_WINDOW_WIDTH, PRINT_CARD_MIN_W,
+        PRINT_CARD_PAD, PRINT_CARD_W, PRINT_CHROME_H, PRINT_CONTROLS_H, PRINT_CONTROLS_MIN_W,
+        PRINT_GAP, PRINT_MARGIN, PRINT_PAGER_H, PRINT_PAGE_MAX_H, PRINT_PREVIEW_INSET,
+        PRINT_PREVIEW_MIN_W, SENDING_DOT_CYCLE, SETTINGS_CONTENT_MIN_W, SETTINGS_CONTENT_W,
+        SETTINGS_GROUP_GAP, SETTINGS_PAD, SETTINGS_ROW_CONFIRM_H, SETTINGS_ROW_H,
+        SETTINGS_ROW_HINT_H, SETTINGS_ROW_TALL_H,
     };
     use crate::i18n::Lang;
     use crate::kiri::{Theme, Tokens};
@@ -6636,32 +6689,34 @@ mod tests {
     /// plataforma. No Windows o `control` é 32 e o segmento mede 36; a pílula
     /// de 28 (o 24 fixo do macOS + 4) deixava o conteúdo furar a superfície
     /// em 8 px, medido em captura antes da correção.
+    /// A pílula do pager tem exatamente a altura do trilho do segmento `‹ ›`
+    /// que ela abraça, e a altura sai de `segmented::spec` — a mesma função que
+    /// o widget usa para se desenhar. O valor fixo de 28 (o do macOS) furava a
+    /// superfície em 8 px no Windows; aqui a comparação é nas três plataformas.
     #[test]
     fn the_pager_pill_is_as_tall_as_the_segment_it_wraps() {
-        let metrics = crate::kiri::Metrics::current();
-        assert_eq!(
-            pager_pill_height(),
-            metrics.control + 4.0,
-            "pager acompanha o controle da plataforma, não o valor do macOS"
-        );
-        // O segmento `Pill` desenha o item mais 2 de trilho em cima e embaixo:
-        // é essa a altura que a pílula tem de abraçar.
-        let segment = metrics.control + 4.0;
-        assert_eq!(pager_pill_height(), segment);
-        // A pílula abraça o segmento nas três plataformas: o valor fixo do
-        // macOS (28) quebrava no Windows (36), que é o defeito medido.
+        use crate::ui::segmented::spec as segment_spec;
         for platform in [
             crate::kiri::Platform::MacOs,
             crate::kiri::Platform::Windows,
             crate::kiri::Platform::Linux,
         ] {
-            let m = crate::kiri::Metrics::for_platform(platform);
-            let pill = m.control + 4.0;
-            let segment = m.control + 4.0;
-            assert!(
-                pill >= segment,
-                "{platform:?}: pílula de {pill} não cobre o segmento de {segment}"
+            let metrics = crate::kiri::Metrics::for_platform(platform);
+            let spec = segment_spec(
+                crate::ui::segmented::Variant::Pill,
+                crate::ui::Size::Regular,
+                metrics,
             );
+            let segment = spec.item + 2.0 * spec.track_padding;
+            assert_eq!(
+                crate::view::pager_pill_height_for(metrics),
+                segment,
+                "{platform:?}: pílula {} tem de abraçar o segmento de {segment}",
+                crate::view::pager_pill_height_for(metrics)
+            );
+            // O segmento é o controle mais o padding do trilho, não um número
+            // escolhido aqui: se o spec mudar, a pílula acompanha.
+            assert_eq!(segment, metrics.control + 2.0 * spec.track_padding);
         }
     }
 
@@ -6697,28 +6752,53 @@ mod tests {
         assert_eq!(pager_v_pad(&too_tall), 0.0);
     }
 
-    /// O swatch herdado e o escolhido se distinguem sem matiz: o herdado é
-    /// vazado com traço tracejado e diagonal, o escolhido leva contorno de
-    /// 2 px, e os demais o fio de 1 px. Esse é o contrato que o captura mediu
-    /// (o texto "padrão" saiu da faixa).
+    /// O swatch herdado se distingue do escolhido **pelo desenho**, e o teste
+    /// O swatch herdado se distingue do escolhido **pelo desenho**, e o teste
+    /// pergunta ao próprio canvas o que ele vai pintar (`strokes()`), não a um
+    /// campo paralelo. Tirar o tracejado ou a diagonal do desenho deixa o
+    /// teste vermelho — são duas mutações independentes. Sem matiz: anel de
+    /// 2 px contra fio de 1 px é peso; tracejado e diagonal são forma.
     #[test]
     fn the_inherited_swatch_is_told_apart_by_shape_not_hue() {
+        let black = iced::Color::BLACK;
+        let drawn = |layers: u8| {
+            SwatchInherit {
+                color: black,
+                side: ANNOT_CHIP,
+                layers,
+            }
+            .strokes()
+            .len()
+        };
+
+        // O spec do herdado é o que chega ao canvas, e o canvas desenha duas
+        // camadas: o contorno tracejado e a diagonal.
         let inherit = swatch_spec(None, true);
-        assert!(inherit.dashed, "herdado é tracejado");
-        assert!(inherit.diagonal, "herdado leva a diagonal");
+        assert_eq!(
+            inherit.layers,
+            INHERIT_OUTLINE | INHERIT_DIAGONAL,
+            "herdado pede as duas camadas"
+        );
+        assert_eq!(drawn(inherit.layers), 2, "canvas desenha as duas camadas");
+        // Cada camada isolada continua saindo sozinha: o teste cobra as duas
+        // separadamente, não só o par.
+        assert_eq!(drawn(INHERIT_OUTLINE), 1, "só o tracejado");
+        assert_eq!(drawn(INHERIT_DIAGONAL), 1, "só a diagonal");
         assert_eq!(inherit.border, 2.0, "escolhido acende o anel");
 
         let chosen = swatch_spec(Some(iced::Color::WHITE), true);
-        assert!(!chosen.dashed && !chosen.diagonal);
+        assert_eq!(chosen.layers, 0, "colorido não desenha camada nenhuma");
+        assert_eq!(drawn(chosen.layers), 0);
         assert_eq!(chosen.border, 2.0);
 
         let plain = swatch_spec(Some(iced::Color::WHITE), false);
-        assert!(!plain.dashed && !plain.diagonal);
+        assert_eq!(plain.layers, 0);
         assert_eq!(plain.border, 1.0, "vizinho fica no fio de 1 px");
 
-        // O alvo fecha o piso de conforto de 24 px de lado.
+        // O alvo fecha o piso de conforto de 24 px de lado, e o chip cabe nele.
         assert!(annot_swatch_target() >= 24.0);
         assert_eq!(annot_swatch_target(), ANNOT_CHIP + 2.0 * ANNOT_CHIP_PAD);
+        assert!(inherit.chip + 2.0 * ANNOT_CHIP_PAD <= annot_swatch_target());
     }
 
     #[test]

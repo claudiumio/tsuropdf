@@ -1315,20 +1315,6 @@ fn lift(color: Color, amount: f32) -> Color {
     }
 }
 
-/// Pílula do documento (toolbar): fundo `surface`, hairline `line`, raio 4.
-pub fn bar_doc_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Style {
-    move |_| container::Style {
-        background: Some(Background::Color(tokens.surface)),
-        border: Border {
-            color: tokens.line,
-            width: 1.0,
-            radius: 4.0.into(),
-        },
-        text_color: Some(tokens.ink),
-        ..container::Style::default()
-    }
-}
-
 /// Aba do documento presa na barra (issue #40, com um documento só): a mesma
 /// superfície da pílula ativa da faixa — `surface`, sem fio, texto `ink` —, mas
 /// com os cantos de baixo retos. Ela encosta na faixa de comandos logo abaixo,
