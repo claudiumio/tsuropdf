@@ -734,18 +734,19 @@ fn pager_v_pad(body: &kiri::TextStyle) -> f32 {
     ((pager_pill_height() - pager_text_box(body)) / 2.0).max(0.0)
 }
 
-/// Pager do leitor: campo de página, `/N` e as setas ‹ ›. As larguras saem do
-/// número de páginas do documento, então o par "N / M" fica centrado em
-/// qualquer contagem (1/2, 9/120).
+/// Pager do leitor: campo de página, `/N` e as setas ‹ ›. O par `X /N` lê
+/// como uma unidade tipográfica: o campo é dimensionado pelos dígitos do
+/// documento e o total é texto puro colado nele, sem caixa própria.
 ///
-/// Alinhamento: o campo e o `/N` recebem a mesma altura de caixa e o mesmo
-/// padding vertical, e os dois centralizam o texto dentro dela. Alinhar por
-/// linha de base não existe no iced; igualar a caixa é o que faz o alinhamento
-/// sobreviver a mudança de entrelinha, de padding e de altura de controle.
+/// Alinhamento vertical: o campo e o `/N` recebem a mesma altura de caixa e o
+/// mesmo padding vertical, e os dois centralizam o texto dentro dela. Alinhar
+/// por linha de base não existe no iced; igualar a caixa é o que faz o
+/// alinhamento sobreviver a mudança de entrelinha, de padding e de altura de
+/// controle. A geometria horizontal sai de `pager_geometry_for`.
 fn pager_pill(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     let n = ready.page_count().max(1);
     let body = kiri::text_style(kiri::TextKind::Body, false);
-    let (field_w, total_w) = pager_widths(n);
+    let geo = pager_geometry_for(n, kiri::Metrics::current());
     let line_h = pager_pill_height();
     // O mesmo respiro nos dois lados: o centro do texto é o centro da linha.
     let v_pad = pager_v_pad(&body);
@@ -764,31 +765,25 @@ fn pager_pill(ready: &Ready, t: Tokens) -> Element<'_, Message> {
                     .align_x(Alignment::Center)
                     .padding(Padding {
                         top: v_pad,
-                        right: 4.0,
+                        right: geo.field_h_pad,
                         bottom: v_pad,
-                        left: 4.0,
+                        left: geo.field_h_pad,
                     })
-                    .width(Length::Fixed(field_w)),
+                    .width(Length::Fixed(geo.field_w)),
                 t.lang.pick(
                     "Ir para página (Enter confirma)",
                     "Go to page (Enter confirms)"
                 ),
                 Position::Bottom
             ),
-            container(
-                text(format!("/{n}"))
-                    .size(body.size)
-                    .line_height(body.line_height)
-                    .font(crate::font::inter(font::Weight::Normal))
-                    .color(t.muted)
-                    .height(Length::Fixed(line_h))
-                    .align_y(Alignment::Center),
-            )
-            .width(Length::Fixed(total_w))
-            .height(Length::Fixed(line_h))
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center),
-            Space::with_width(Length::Fixed(4.0)),
+            text(format!("/{n}"))
+                .size(body.size)
+                .line_height(body.line_height)
+                .font(crate::font::inter(font::Weight::Normal))
+                .color(t.muted)
+                .height(Length::Fixed(line_h))
+                .align_y(Alignment::Center),
+            Space::with_width(Length::Fixed(geo.outer_gap)),
             segmented(
                 t,
                 SegVariant::Pill,
@@ -805,13 +800,13 @@ fn pager_pill(ready: &Ready, t: Tokens) -> Element<'_, Message> {
             )
             .view(),
         ]
-        .spacing(2)
+        .spacing(geo.inner_gap)
         .align_y(Alignment::Center),
     )
     // A linha do conteúdo mais nada: o segmento ‹ › já tem o próprio trilho de
     // 2 px e a pílula o abraça. A altura sai de `pager_pill_height`.
     .height(Length::Fixed(line_h))
-    .padding(Padding::from([0, 10]))
+    .padding(Padding::from([0.0, geo.pill_h_pad]))
     .style(kiri::pill_style(t))
     .into()
 }
@@ -6370,37 +6365,61 @@ fn failed<'a>(source: &'a OpenSource, message: &'a str, t: Tokens) -> Element<'a
     .into()
 }
 
-/// Larguras do indicador de página: o campo com o número atual e a caixa do
-/// total `/N`. As duas crescem com o número de dígitos do documento, então o
-/// par fica centrado e com o mesmo peso visual em 2 ou em 900 páginas.
-fn pager_widths(pages: u32) -> (f32, f32) {
-    // Dígito mais largo da Inter na escala do corpo (13 px): 1323/2048 em ≈
-    // 8,4 px. A Inter é proporcional, então a reserva usa o maior dígito para
-    // o par "N / M" não pular quando o número muda.
-    const DIGIT: f32 = 8.4;
-    let digits = pages.to_string().len();
-    // O campo aceita digitar até o número de dígitos do documento, com um
-    // mínimo de dois para o texto não encostar na borda.
-    let field_digits = digits.max(2) as f32;
-    // O total mostra "/" mais todos os dígitos.
-    let total_digits = (digits + 1) as f32;
-    (DIGIT * field_digits + 12.0, DIGIT * total_digits + 6.0)
+/// Largura do dígito mais largo da Inter na escala do corpo (13 px):
+/// 1323/2048 em ≈ 8,4 px. A Inter é proporcional, então a reserva usa o
+/// maior dígito para o par não pular quando o número muda.
+const PAGER_DIGIT_W: f32 = 8.4;
+
+/// Folga do campo além do dígito mais largo, em px. Sem ela, em documento
+/// de um dígito o caret termina colado na borda direita do campo.
+const PAGER_CARET_CLEARANCE: f32 = 1.0;
+
+/// Geometria horizontal do pager: o campo, os respiros do par `X /N` e o
+/// respiro até o segmento `‹ ›`.
+///
+/// O campo é dimensionado pelos dígitos do documento — o máximo que a página
+/// atual pode ocupar — sem mínimo de dois dígitos: reservar um dígito a mais
+/// faz o número flutuar na caixa. O `/N` não tem caixa própria; é texto puro
+/// colado no campo, então o par lê como uma unidade tipográfica. O respiro
+/// interno é o padding do trilho do segmento (2 px), constante em qualquer
+/// documento; a separação até as setas é quatro vezes isso, até a borda do
+/// trilho. A pílula abraça o segmento que envolve: respiro lateral de meio
+/// ícone mais o trilho, sem número solto.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PagerGeometry {
+    field_w: f32,
+    field_h_pad: f32,
+    inner_gap: f32,
+    outer_gap: f32,
+    pill_h_pad: f32,
+}
+
+fn pager_geometry_for(pages: u32, metrics: kiri::Metrics) -> PagerGeometry {
+    let spec = segmented::spec(SegVariant::Pill, crate::ui::Size::Regular, metrics);
+    let digits = pages.to_string().len() as f32;
+    PagerGeometry {
+        field_w: PAGER_DIGIT_W * digits + PAGER_CARET_CLEARANCE + 2.0 * spec.track_padding,
+        field_h_pad: spec.track_padding,
+        inner_gap: spec.track_padding,
+        outer_gap: 4.0 * spec.track_padding,
+        pill_h_pad: spec.icon / 2.0 + spec.track_padding,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         annot_row_visible, annot_swatch_target, chrome_rows, command_row_height, dot_alpha,
-        outline_title, pager_pill_height, pager_text_box, pager_v_pad, pager_widths, print_layout,
-        settings_anchor, settings_column_width, settings_group_height, settings_groups,
-        swatch_spec, sweep_x, sweep_x_eased, SettingsControl, SettingsRowSpec, SwatchInherit,
-        ANNOT_CHIP, ANNOT_CHIP_PAD, ANNOT_ROW_MIN_WIDTH, INHERIT_DIAGONAL, INHERIT_OUTLINE,
-        LOADING_BAR_W, LOADING_SEG_W, LOADING_STEPS, MIN_WINDOW_WIDTH, PRINT_CARD_MIN_W,
-        PRINT_CARD_PAD, PRINT_CARD_W, PRINT_CHROME_H, PRINT_CONTROLS_H, PRINT_CONTROLS_MIN_W,
-        PRINT_GAP, PRINT_MARGIN, PRINT_PAGER_H, PRINT_PAGE_MAX_H, PRINT_PREVIEW_INSET,
-        PRINT_PREVIEW_MIN_W, SENDING_DOT_CYCLE, SETTINGS_CONTENT_MIN_W, SETTINGS_CONTENT_W,
-        SETTINGS_GROUP_GAP, SETTINGS_PAD, SETTINGS_ROW_CONFIRM_H, SETTINGS_ROW_H,
-        SETTINGS_ROW_HINT_H, SETTINGS_ROW_TALL_H,
+        outline_title, pager_geometry_for, pager_pill_height, pager_text_box, pager_v_pad,
+        print_layout, settings_anchor, settings_column_width, settings_group_height,
+        settings_groups, swatch_spec, sweep_x, sweep_x_eased, SettingsControl, SettingsRowSpec,
+        SwatchInherit, ANNOT_CHIP, ANNOT_CHIP_PAD, ANNOT_ROW_MIN_WIDTH, INHERIT_DIAGONAL,
+        INHERIT_OUTLINE, LOADING_BAR_W, LOADING_SEG_W, LOADING_STEPS, MIN_WINDOW_WIDTH,
+        PRINT_CARD_MIN_W, PRINT_CARD_PAD, PRINT_CARD_W, PRINT_CHROME_H, PRINT_CONTROLS_H,
+        PRINT_CONTROLS_MIN_W, PRINT_GAP, PRINT_MARGIN, PRINT_PAGER_H, PRINT_PAGE_MAX_H,
+        PRINT_PREVIEW_INSET, PRINT_PREVIEW_MIN_W, SENDING_DOT_CYCLE, SETTINGS_CONTENT_MIN_W,
+        SETTINGS_CONTENT_W, SETTINGS_GROUP_GAP, SETTINGS_PAD, SETTINGS_ROW_CONFIRM_H,
+        SETTINGS_ROW_H, SETTINGS_ROW_HINT_H, SETTINGS_ROW_TALL_H,
     };
     use crate::i18n::Lang;
     use crate::kiri::{Theme, Tokens};
@@ -6801,18 +6820,57 @@ mod tests {
         assert!(inherit.chip + 2.0 * ANNOT_CHIP_PAD <= annot_swatch_target());
     }
 
+    /// O par `X /N` é uma unidade tipográfica: o campo reserva só os dígitos
+    /// do documento (sem mínimo de dois, que fazia o número flutuar), o
+    /// respiro interno é o padding do trilho do segmento, e a separação até
+    /// as setas é quatro vezes isso. A pílula abraça o segmento: respiro de
+    /// meio ícone mais o trilho. As três plataformas saem do mesmo `Spec`.
     #[test]
-    fn pager_widths_fit_the_document_page_count() {
-        // Dois dígitos no campo e "/2" no total, reservando o dígito mais largo
-        // da Inter (8,4 px a 13 px).
-        let w = |pages: u32| pager_widths(pages);
-        assert!((w(2).0 - 28.8).abs() < 0.01, "{:?}", w(2));
-        assert!((w(2).1 - 22.8).abs() < 0.01, "{:?}", w(2));
-        // Documento de três dígitos: o par cresce junto.
-        assert!((w(120).0 - 37.2).abs() < 0.01, "{:?}", w(120));
-        assert!((w(120).1 - 39.6).abs() < 0.01, "{:?}", w(120));
-        assert!(pager_widths(900).1 > pager_widths(9).1);
-        assert!(pager_widths(900).0 >= pager_widths(9).0);
+    fn the_pager_pair_reads_as_one_typographic_unit() {
+        use crate::ui::segmented::spec as segment_spec;
+        for platform in [
+            crate::kiri::Platform::MacOs,
+            crate::kiri::Platform::Windows,
+            crate::kiri::Platform::Linux,
+        ] {
+            let metrics = crate::kiri::Metrics::for_platform(platform);
+            let spec = segment_spec(
+                crate::ui::segmented::Variant::Pill,
+                crate::ui::Size::Regular,
+                metrics,
+            );
+            for pages in [1u32, 2, 9, 10, 99, 120, 900, 10_000] {
+                let geo = pager_geometry_for(pages, metrics);
+                let digits = pages.to_string().len() as f32;
+                // Sem mínimo de dois dígitos: reservar um a mais fazia o número
+                // flutuar; sem a folga de caret, ele encosta na borda ao digitar.
+                assert!(
+                    (geo.field_w - (8.4 * digits + 1.0 + 2.0 * spec.track_padding)).abs() < 0.01,
+                    "{platform:?} {pages}p: campo {}",
+                    geo.field_w
+                );
+                assert!(
+                    geo.field_w >= 8.4 * digits + 1.0,
+                    "{platform:?} {pages}p: caret sem folga em {}",
+                    geo.field_w
+                );
+                assert_eq!(geo.field_h_pad, spec.track_padding, "{platform:?} {pages}p");
+                // Respiro interno constante; separação até as setas, quatro vezes.
+                assert_eq!(geo.inner_gap, spec.track_padding, "{platform:?} {pages}p");
+                assert_eq!(
+                    geo.outer_gap,
+                    4.0 * spec.track_padding,
+                    "{platform:?} {pages}p"
+                );
+                assert!(geo.outer_gap > geo.inner_gap, "{platform:?} {pages}p");
+                // A pílula abraça o segmento, sem número solto de padding.
+                assert!(
+                    (geo.pill_h_pad - (spec.icon / 2.0 + spec.track_padding)).abs() < 0.01,
+                    "{platform:?} {pages}p: pílula {}",
+                    geo.pill_h_pad
+                );
+            }
+        }
     }
 
     #[test]
