@@ -6370,6 +6370,10 @@ fn failed<'a>(source: &'a OpenSource, message: &'a str, t: Tokens) -> Element<'a
 /// maior dígito para o par não pular quando o número muda.
 const PAGER_DIGIT_W: f32 = 8.4;
 
+/// Folga do campo além do dígito mais largo, em px. Sem ela, em documento
+/// de um dígito o caret termina colado na borda direita do campo.
+const PAGER_CARET_CLEARANCE: f32 = 1.0;
+
 /// Geometria horizontal do pager: o campo, os respiros do par `X /N` e o
 /// respiro até o segmento `‹ ›`.
 ///
@@ -6394,7 +6398,7 @@ fn pager_geometry_for(pages: u32, metrics: kiri::Metrics) -> PagerGeometry {
     let spec = segmented::spec(SegVariant::Pill, crate::ui::Size::Regular, metrics);
     let digits = pages.to_string().len() as f32;
     PagerGeometry {
-        field_w: PAGER_DIGIT_W * digits + 2.0 * spec.track_padding,
+        field_w: PAGER_DIGIT_W * digits + PAGER_CARET_CLEARANCE + 2.0 * spec.track_padding,
         field_h_pad: spec.track_padding,
         inner_gap: spec.track_padding,
         outer_gap: 4.0 * spec.track_padding,
@@ -6838,11 +6842,16 @@ mod tests {
             for pages in [1u32, 2, 9, 10, 99, 120, 900, 10_000] {
                 let geo = pager_geometry_for(pages, metrics);
                 let digits = pages.to_string().len() as f32;
-                // Sem mínimo de dois dígitos: uma página reservava 28,8 px para
-                // um dígito de 8,4, e o número flutuava no centro da caixa.
+                // Sem mínimo de dois dígitos: reservar um a mais fazia o número
+                // flutuar; sem a folga de caret, ele encosta na borda ao digitar.
                 assert!(
-                    (geo.field_w - (8.4 * digits + 2.0 * spec.track_padding)).abs() < 0.01,
+                    (geo.field_w - (8.4 * digits + 1.0 + 2.0 * spec.track_padding)).abs() < 0.01,
                     "{platform:?} {pages}p: campo {}",
+                    geo.field_w
+                );
+                assert!(
+                    geo.field_w >= 8.4 * digits + 1.0,
+                    "{platform:?} {pages}p: caret sem folga em {}",
                     geo.field_w
                 );
                 assert_eq!(geo.field_h_pad, spec.track_padding, "{platform:?} {pages}p");
