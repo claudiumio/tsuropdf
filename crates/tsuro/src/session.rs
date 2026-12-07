@@ -4328,9 +4328,23 @@ impl Session {
                     // segue o caminho do clique abaixo. Soltar fora da página
                     // cancela o gesto (DragCancelled zera a âncora).
                     if let Some(anchor) = ready.press_anchor.clone() {
+                        // Nota não se cria no gesto: `annotate_selection`
+                        // grava `text: ""` para qualquer tipo, e um marcador
+                        // de nota mudo só abriria o editor num segundo clique
+                        // (issue #274, revisão TSUA-8). Com o tipo Nota, o
+                        // arrasto abre o rascunho como o N em Selecionar;
+                        // sem rascunho (draft já aberto), nada se cria.
                         if let Some(kind) = ready.tool.mark_kind() {
                             if anchor.exact
                                 && Some(anchor.sel.clone()) != ready.selection
+                                && kind == AnnotKind::Note
+                                && ready.open_note_draft()
+                            {
+                                return crate::view::focus_postit();
+                            }
+                            if anchor.exact
+                                && Some(anchor.sel.clone()) != ready.selection
+                                && kind != AnnotKind::Note
                                 && ready.annotate_selection(kind)
                             {
                                 ready.selection = None;
@@ -4889,8 +4903,12 @@ impl Session {
                     ready.save_warning = false;
                     // Esc sai do Marcador antes da busca: quem está marcando
                     // em um gesto precisa de uma saída de um toque, ou
-                    // continua marcando sem querer (issue #274).
-                    if matches!(ready.tool, Tool::Mark { .. }) {
+                    // continua marcando sem querer (issue #274). Com o
+                    // diálogo de impressão aberto, quem fecha é o diálogo:
+                    // o bloco lá embaixo já o fecha quando não está busy, e
+                    // sair da ferramenta antes dele deixaria o diálogo na
+                    // tela com a ferramenta já desligada.
+                    if matches!(ready.tool, Tool::Mark { .. }) && ready.print_dialog.is_none() {
                         ready.tool = Tool::Select;
                         return Task::none();
                     }
@@ -12990,7 +13008,7 @@ mod tests {
 
     fn synthetic_ready() -> Ready {
         // Sem `sample_ready` não há `Ready` para vestir com a camada: o
-        // teste de comportamento sai pulado com motivo, nunca verde à toa.
+        // teste de comportamento falha alto aqui, nunca sai verde à toa.
         panic!("Pdfium indisponível: sem fixture não há sessão para provar a ferramenta")
     }
 
@@ -13169,6 +13187,62 @@ mod tests {
         match &session {
             Session::Ready(tabs) => {
                 assert_eq!(tabs.active().tool, Tool::Select);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Tipo Nota com o Marcador ativo (issue #274, revisão TSUA-8): o
+    /// arrasto abre o rascunho como o N em Selecionar — nunca grava uma
+    /// `Annotation{kind: Note, text: ""}` muda no gesto.
+    #[test]
+    fn mark_tool_note_drag_opens_draft_without_creating() {
+        let mut ready = tool_ready();
+        ready.tool = Tool::Mark {
+            kind: AnnotKind::Note,
+        };
+        let mut session = Session::Ready(Tabs::single(ready));
+        drag_a_to_c(&mut session);
+        match &session {
+            Session::Ready(tabs) => {
+                let ready = tabs.active();
+                assert!(ready.annotations.is_empty(), "nota muda não foi criada");
+                assert!(ready.note_draft.is_some(), "o rascunho abriu no gesto");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Esc com o diálogo de impressão aberto fecha o diálogo, não sai da
+    /// ferramenta (issue #274, revisão TSUA-8): a ferramenta continua
+    /// `Mark` depois do primeiro Esc; o segundo sai dela.
+    #[test]
+    fn escape_with_print_dialog_closes_dialog_before_tool() {
+        let mut ready = tool_ready();
+        ready.tool = Tool::Mark {
+            kind: AnnotKind::Highlight,
+        };
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::OpenPrintDialog);
+        apply(&mut session, Message::ClosePrintDialog);
+        match &session {
+            Session::Ready(tabs) => {
+                let ready = tabs.active();
+                assert!(ready.print_dialog.is_none(), "o diálogo fechou");
+                assert_eq!(
+                    ready.tool,
+                    Tool::Mark {
+                        kind: AnnotKind::Highlight
+                    },
+                    "a ferramenta ficou ligada"
+                );
+            }
+            _ => unreachable!(),
+        }
+        apply(&mut session, Message::ClosePrintDialog);
+        match &session {
+            Session::Ready(tabs) => {
+                assert_eq!(tabs.active().tool, Tool::Select, "o segundo Esc sai");
             }
             _ => unreachable!(),
         }

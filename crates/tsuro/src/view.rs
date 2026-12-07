@@ -897,11 +897,12 @@ fn zoom_segment(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     .view()
 }
 
-/// Segmento de marcar. Os quatro verbos só existem com seleção viva:
-/// `Message::Annotate` é no-op sem ela (`annotate_selection` devolve `false`),
-/// então um botão aqui seria um controle morto. A tira de cores fica sempre —
-/// `Message::SetAnnotColor` só grava preferência, e o leitor escolhe a cor da
-/// próxima marcação antes de selecionar.
+/// Segmento de anotar: os quatro verbos e a tira de cores. Sem ferramenta
+/// `Mark`, os verbos só existem com seleção viva (`Annotate` sem seleção é
+/// no-op e o botão seria controle morto); com `Mark` ativo eles são o tipo
+/// que o gesto cria, sempre visíveis e acesos no tipo corrente. A tira de
+/// cores fica sempre — `Message::SetAnnotColor` só grava preferência, e o
+/// leitor escolhe a cor da próxima marcação antes de selecionar.
 ///
 /// As cores nomeadas (#132, F-MARC-05): cinco swatches explícitos em vez de um
 /// botão que cicla, mais o herdado, que apaga a preferência e devolve o default
@@ -913,10 +914,12 @@ fn zoom_segment(ready: &Ready, t: Tokens) -> Element<'_, Message> {
 /// swatch mostra o estado em vez de falar sobre ele. Nenhum swatch acende sem
 /// preferência, então o indicador nunca mente sobre a cor da próxima marcação.
 /// 0–5 escolhem pelo teclado.
-/// O desenho do verbo no tipo que a ferramenta `Mark` cria (issue #274):
-/// o aceso é o par fundo `accent_bg` + glifo em `accent` (o do botão de
-/// barra ativo, `ibtn_style`), não um matiz novo — o mesmo par que o grupo
-/// de ferramenta usa, então o estado se lê igual nos dois lugares.
+/// Desenho do verbo aceso no tipo que a ferramenta `Mark` cria: fundo
+/// `accent_bg` (o par do botão de barra ativo, `ibtn_style`) com o texto em
+/// `ink`, não em `accent` — o rótulo de 12px em `accent` sobre `accent_bg`
+/// mede 4,22:1 no tema claro, abaixo do piso de 4,5:1, e o desenho do
+/// estado não pode custar a leitura do rótulo. O glifo segue em `accent`
+/// via `seg_icon`; quem não separa matiz lê o fundo, não a cor da tinta.
 fn annot_verb_style(
     t: Tokens,
     active: bool,
@@ -932,7 +935,7 @@ fn annot_verb_style(
         };
         button::Style {
             background: Some(Background::Color(background)),
-            text_color: if active { t.accent } else { t.ink },
+            text_color: t.ink,
             ..button::Style::default()
         }
     }
