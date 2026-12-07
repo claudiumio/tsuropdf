@@ -24,8 +24,9 @@ use crate::session::{
     display_pt, display_rect, marker_side, page_pt_at, AnnotColor, AnnotKind, AnnotScope,
     AnnotationRow, MenuCommand, MenuEntry, Message, NavCmd, NoteDraft, OpenSource, PaletteItem,
     PaletteState, PanelKey, PanelTab, PrintDialog, RangeMode, Ready, RecoveryState, Session,
-    SettingsPanel, SettingsSection, Signatures, Tabs, UpdateState, ViewMode, Zoom, ZoomFactor,
-    ANNOT_ROW, DOC_PAD_BOTTOM, DOC_PAD_TOP, DOC_PAD_X, PAGES_PANEL_W, SIG_PANEL_W, THUMB_ROW,
+    SettingsPanel, SettingsSection, Signatures, Tabs, Tool, UpdateState, ViewMode, Zoom,
+    ZoomFactor, ANNOT_ROW, DOC_PAD_BOTTOM, DOC_PAD_TOP, DOC_PAD_X, PAGES_PANEL_W, SIG_PANEL_W,
+    THUMB_ROW,
 };
 use crate::ui::button::Tone;
 use crate::ui::segmented::{
@@ -60,11 +61,55 @@ pub const MIN_WINDOW_WIDTH: f32 = 700.0;
 /// Abaixo desta largura o segmento de anotar sai da faixa de comandos: com
 /// seleção viva ele é o maior bloco e a faixa passaria dos 700. A
 /// mini-toolbar flutuante da seleção continua anotando, então a função não
-/// se perde — só deixa de morar na faixa.
+/// se perde — só deixa de morar na faixa. O grupo de ferramenta (issue #274)
+/// mora no mesmo bloco e escoa no mesmo breakpoint: um escoamento só, sem
+/// terceira regra; o HUD e a barra de estado seguem dizendo o modo ativo
+/// nas janelas estreitas.
 const ANNOT_ROW_MIN_WIDTH: f32 = 880.0;
 
 fn annot_row_visible(width: f32) -> bool {
     width >= ANNOT_ROW_MIN_WIDTH
+}
+
+/// Largura que o grupo de ferramenta (issue #274) ocupa na faixa, em px
+/// lógicos, medida da plataforma corrente. A geometria sai do `Spec` do
+/// segmentado, a mesma fonte que o `view()` pinta, então a conta não pode
+/// divergir do desenho: cada segmento-ícone é `item` de largura (o
+/// `Padding` de `centered(item, icon)` dentro do botão) mais o padding do
+/// trilho dos dois lados. É a conta que o teste da dobra lê — não um
+/// literal copiado do layout. Só o teste de dobra lê esta conta.
+#[cfg(test)]
+pub(crate) fn tool_group_width(metrics: kiri::Metrics) -> f32 {
+    let spec = segmented::spec(SegVariant::Pill, crate::ui::Size::Regular, metrics);
+    2.0 * spec.item + 2.0 * spec.track_padding
+}
+
+/// Grupo de ferramenta da faixa (issue #274): selecionar ou marcar direto,
+/// dois segmentos-ícone com o ativo desenhado pelo `Pill` (fundo
+/// `accent_bg`, glifo em `accent` — o mesmo desenho do pager/zoom, sem cor
+/// nova e sem depender só de matiz: a forma é o par de glifos e a pílula
+/// sob um deles). `text-select` é o mais literal do catálogo para "o mouse
+/// seleciona"; `highlighter` já é o glifo do verbo Destacar. Sem rótulo de
+/// texto: o rótulo mora no tooltip, como o resto da faixa.
+fn tool_segment(ready: &Ready, t: Tokens) -> Element<'_, Message> {
+    let mark = ready.tool.mark_kind();
+    segmented(
+        t,
+        SegVariant::Pill,
+        vec![
+            SegmentItem::icon("text-select")
+                .selected(mark.is_none())
+                .tooltip(t.lang.pick("Selecionar (T)", "Select (T)"))
+                .on_press(Message::SetTool(Tool::Select)),
+            SegmentItem::icon("highlighter")
+                .selected(mark.is_some())
+                .tooltip(t.lang.pick("Marcador (T)", "Marker (T)"))
+                .on_press(Message::SetTool(Tool::Mark {
+                    kind: mark.unwrap_or(AnnotKind::Highlight),
+                })),
+        ],
+    )
+    .view()
 }
 
 /// As linhas do chrome que dependem do estado, não da plataforma. `above` fica
@@ -331,7 +376,10 @@ pub fn chrome(session: &Session, theme: Theme, lang: Lang) -> Element<'_, Messag
 /// estado de Modo Anotação. Só a pílula captura clique, o resto atravessa.
 fn hud(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     // Sem seleção e sem marcações não há nada a dizer: nada de pílula vazia.
-    if ready.selection_plain_text().is_none() && ready.annotations.is_empty() {
+    if ready.selection_plain_text().is_none()
+        && ready.annotations.is_empty()
+        && !matches!(ready.tool, Tool::Mark { .. })
+    {
         return Space::new(Length::Shrink, Length::Shrink).into();
     }
     let pill = row![
@@ -426,16 +474,16 @@ fn seg_icon(file: &str, t: Tokens) -> Element<'static, Message> {
     kiri::ori_icon(file, kiri::Metrics::current().icon(), t.accent)
 }
 
-/// Botão-ícone dentro de segmentos: o conteúdo do controle (24 no macOS)
-/// menos o que o ícone já ocupa, metade de cada lado.
-fn control_seg(
-    t: Tokens,
-    btn: iced::widget::button::Button<'_, Message>,
-) -> iced::widget::button::Button<'_, Message> {
-    let icon = kiri::Metrics::current().icon();
-    let pad = (kiri::Metrics::current().control - icon) / 2.0;
-    btn.padding(Padding::from([pad, pad]))
-        .style(kiri::bar_btn_style(t, false))
+/// Verbo do tipo de marcação, para a barra de estado dizer o que a
+/// ferramenta `Mark` cria (issue #274). O nome do tipo é `annot_kind_label`
+/// (abaixo); aqui é a ação, porque "Marcador: nota" se lê como objeto.
+fn annot_kind_verb(kind: AnnotKind, lang: Lang) -> &'static str {
+    match kind {
+        AnnotKind::Highlight => lang.pick("destacar", "highlight"),
+        AnnotKind::Underline => lang.pick("sublinhar", "underline"),
+        AnnotKind::Strikeout => lang.pick("riscar", "strikeout"),
+        AnnotKind::Note => lang.pick("nota", "note"),
+    }
 }
 
 /// Texto da dica de identidade: nome inteiro + caminho (abas e pílula).
@@ -849,11 +897,12 @@ fn zoom_segment(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     .view()
 }
 
-/// Segmento de marcar. Os quatro verbos só existem com seleção viva:
-/// `Message::Annotate` é no-op sem ela (`annotate_selection` devolve `false`),
-/// então um botão aqui seria um controle morto. A tira de cores fica sempre —
-/// `Message::SetAnnotColor` só grava preferência, e o leitor escolhe a cor da
-/// próxima marcação antes de selecionar.
+/// Segmento de anotar: os quatro verbos e a tira de cores. Sem ferramenta
+/// `Mark`, os verbos só existem com seleção viva (`Annotate` sem seleção é
+/// no-op e o botão seria controle morto); com `Mark` ativo eles são o tipo
+/// que o gesto cria, sempre visíveis e acesos no tipo corrente. A tira de
+/// cores fica sempre — `Message::SetAnnotColor` só grava preferência, e o
+/// leitor escolhe a cor da próxima marcação antes de selecionar.
 ///
 /// As cores nomeadas (#132, F-MARC-05): cinco swatches explícitos em vez de um
 /// botão que cicla, mais o herdado, que apaga a preferência e devolve o default
@@ -865,12 +914,48 @@ fn zoom_segment(ready: &Ready, t: Tokens) -> Element<'_, Message> {
 /// swatch mostra o estado em vez de falar sobre ele. Nenhum swatch acende sem
 /// preferência, então o indicador nunca mente sobre a cor da próxima marcação.
 /// 0–5 escolhem pelo teclado.
+/// Desenho do verbo aceso no tipo que a ferramenta `Mark` cria: fundo
+/// `accent_bg` (o par do botão de barra ativo, `ibtn_style`) com o texto em
+/// `ink`, não em `accent` — o rótulo de 12px em `accent` sobre `accent_bg`
+/// mede 4,22:1 no tema claro, abaixo do piso de 4,5:1, e o desenho do
+/// estado não pode custar a leitura do rótulo. O glifo segue em `accent`
+/// via `seg_icon`; quem não separa matiz lê o fundo, não a cor da tinta.
+fn annot_verb_style(
+    t: Tokens,
+    active: bool,
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let background = if active {
+            t.accent_bg
+        } else {
+            match status {
+                button::Status::Hovered | button::Status::Pressed => t.hover,
+                _ => Color::TRANSPARENT,
+            }
+        };
+        button::Style {
+            background: Some(Background::Color(background)),
+            text_color: t.ink,
+            ..button::Style::default()
+        }
+    }
+}
+
 fn annot_segment(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     // Rótulo só com janela larga (Stitch: `hidden xl:inline`, 1280px); estreita
     // fica ícone + tecla, que é o que cabe na faixa.
     let wide = ready.viewport().width >= 1280.0;
     let mut segments = row![].spacing(0).align_y(Alignment::Center);
-    if ready.selection_plain_text().is_some() {
+    // Com o marcador ligado os verbos são "o que vou criar" (issue #274):
+    // aparecem sempre (sem seleção viva, que não existe no gesto), acesos
+    // no tipo que a ferramenta cria. Sem marcador, voltam a exigir seleção
+    // viva — `Annotate` sem seleção é no-op e o botão seria controle morto.
+    // Os dois estados usam a mesma mensagem: `Annotate` troca o tipo quando
+    // `Mark` está ativo e marca a seleção quando está em `Select`.
+    let show_verbs =
+        ready.selection_plain_text().is_some() || matches!(ready.tool, Tool::Mark { .. });
+    if show_verbs {
+        let mark_kind = ready.tool.mark_kind();
         let hint = |key: &'static str| {
             text(key)
                 .size(10)
@@ -884,58 +969,46 @@ fn annot_segment(ready: &Ready, t: Tokens) -> Element<'_, Message> {
             }
             content.push(hint(key))
         };
+        // O verbo que a ferramenta cria ganha a pintura de ativo (issue
+        // #274): com `Mark`, é o tipo do próximo gesto, não uma ação sobre a
+        // seleção. O clique segue mandando `Annotate` — quem lê o estado é
+        // o handler da sessão.
+        let verb = |icon: &'static str, kind: AnnotKind, label: &'static str, key: &'static str| {
+            let content = tool(seg_icon(icon, t), label, key);
+            tip(
+                t,
+                button(content)
+                    .padding(Padding::from([2, 4]))
+                    .style(annot_verb_style(t, mark_kind == Some(kind)))
+                    .on_press(Message::Annotate(kind)),
+                format!("{label} ({key})"),
+                Position::Bottom,
+            )
+        };
         segments = segments
-            .push(tip(
-                t,
-                control_seg(
-                    t,
-                    button(tool(
-                        seg_icon("highlighter", t),
-                        t.lang.pick("Destacar", "Highlight"),
-                        "H",
-                    ))
-                    .on_press(Message::Annotate(AnnotKind::Highlight)),
-                ),
-                t.lang.pick("Destacar (H)", "Highlight (H)"),
-                Position::Bottom,
+            .push(verb(
+                "highlighter",
+                AnnotKind::Highlight,
+                t.lang.pick("Destacar", "Highlight"),
+                "H",
             ))
-            .push(tip(
-                t,
-                control_seg(
-                    t,
-                    button(tool(
-                        seg_icon("underline", t),
-                        t.lang.pick("Sublinhar", "Underline"),
-                        "U",
-                    ))
-                    .on_press(Message::Annotate(AnnotKind::Underline)),
-                ),
-                t.lang.pick("Sublinhar (U)", "Underline (U)"),
-                Position::Bottom,
+            .push(verb(
+                "underline",
+                AnnotKind::Underline,
+                t.lang.pick("Sublinhar", "Underline"),
+                "U",
             ))
-            .push(tip(
-                t,
-                control_seg(
-                    t,
-                    button(tool(
-                        seg_icon("strike", t),
-                        t.lang.pick("Riscar", "Strikeout"),
-                        "S",
-                    ))
-                    .on_press(Message::Annotate(AnnotKind::Strikeout)),
-                ),
-                t.lang.pick("Riscar (S)", "Strikeout (S)"),
-                Position::Bottom,
+            .push(verb(
+                "strike",
+                AnnotKind::Strikeout,
+                t.lang.pick("Riscar", "Strikeout"),
+                "S",
             ))
-            .push(tip(
-                t,
-                control_seg(
-                    t,
-                    button(tool(seg_icon("note", t), t.lang.pick("Nota", "Note"), "N"))
-                        .on_press(Message::Annotate(AnnotKind::Note)),
-                ),
-                t.lang.pick("Nota (N)", "Note (N)"),
-                Position::Bottom,
+            .push(verb(
+                "note",
+                AnnotKind::Note,
+                t.lang.pick("Nota", "Note"),
+                "N",
             ));
     }
     let mut swatches = row![].spacing(0).align_y(Alignment::Center);
@@ -1218,6 +1291,11 @@ fn shield_toggle(ready: &Ready, t: Tokens) -> Element<'_, Message> {
 pub(crate) fn command_row_left<'a>(ready: &'a Ready, t: Tokens) -> Vec<Element<'a, Message>> {
     let mut left = vec![pager_pill(ready, t), kiri::vsep(t), zoom_segment(ready, t)];
     if annot_row_visible(ready.viewport().width) {
+        // Grupo de ferramenta + segmento de anotar no mesmo bloco (issue
+        // #274): os dois escoam juntos abaixo de 880. Fio entre eles para
+        // não fundir duas ideias — ferramenta é o gesto, verbos são o tipo.
+        left.push(kiri::vsep(t));
+        left.push(tool_segment(ready, t));
         left.push(kiri::vsep(t));
         left.push(annot_segment(ready, t));
     }
@@ -1336,7 +1414,11 @@ fn status_bar(ready: &Ready, t: Tokens) -> Element<'_, Message> {
         ..container::Style::default()
     });
     // Seleção: o contador é o que `annotate_selection` exige. Sem seleção a
-    // barra diz que não há marcação, não "zero caracteres".
+    // barra diz que não há marcação, não "zero caracteres". Com o marcador
+    // ligado o fato é outro — o gesto já marca — então a barra diz a
+    // ferramenta ativa em vez de "nenhuma" (issue #274): quem está
+    // marcando em um gesto não pode olhar para "nenhuma" e achar que não
+    // está marcando.
     let selection = match ready.selection_plain_text() {
         Some(text) => format!(
             "{}: {} {}",
@@ -1344,11 +1426,19 @@ fn status_bar(ready: &Ready, t: Tokens) -> Element<'_, Message> {
             text.chars().count(),
             t.lang.pick("caracteres", "characters")
         ),
-        None => format!(
-            "{}: {}",
-            t.lang.pick("Marcação", "Markup"),
-            t.lang.pick("nenhuma", "none")
-        ),
+        None => match ready.tool {
+            Tool::Mark { kind } => format!(
+                "{}: {} ({})",
+                t.lang.pick("Marcador", "Marker"),
+                annot_kind_verb(kind, t.lang),
+                t.lang.pick("Esc volta", "Esc exits")
+            ),
+            Tool::Select => format!(
+                "{}: {}",
+                t.lang.pick("Marcação", "Markup"),
+                t.lang.pick("nenhuma", "none")
+            ),
+        },
     };
     let content = row![
         left,
@@ -6412,14 +6502,14 @@ mod tests {
         annot_row_visible, annot_swatch_target, chrome_rows, command_row_height, dot_alpha,
         outline_title, pager_geometry_for, pager_pill_height, pager_text_box, pager_v_pad,
         print_layout, settings_anchor, settings_column_width, settings_group_height,
-        settings_groups, swatch_spec, sweep_x, sweep_x_eased, SettingsControl, SettingsRowSpec,
-        SwatchInherit, ANNOT_CHIP, ANNOT_CHIP_PAD, ANNOT_ROW_MIN_WIDTH, INHERIT_DIAGONAL,
-        INHERIT_OUTLINE, LOADING_BAR_W, LOADING_SEG_W, LOADING_STEPS, MIN_WINDOW_WIDTH,
-        PRINT_CARD_MIN_W, PRINT_CARD_PAD, PRINT_CARD_W, PRINT_CHROME_H, PRINT_CONTROLS_H,
-        PRINT_CONTROLS_MIN_W, PRINT_GAP, PRINT_MARGIN, PRINT_PAGER_H, PRINT_PAGE_MAX_H,
-        PRINT_PREVIEW_INSET, PRINT_PREVIEW_MIN_W, SENDING_DOT_CYCLE, SETTINGS_CONTENT_MIN_W,
-        SETTINGS_CONTENT_W, SETTINGS_GROUP_GAP, SETTINGS_PAD, SETTINGS_ROW_CONFIRM_H,
-        SETTINGS_ROW_H, SETTINGS_ROW_HINT_H, SETTINGS_ROW_TALL_H,
+        settings_groups, swatch_spec, sweep_x, sweep_x_eased, tool_group_width, SettingsControl,
+        SettingsRowSpec, SwatchInherit, ANNOT_CHIP, ANNOT_CHIP_PAD, ANNOT_ROW_MIN_WIDTH,
+        INHERIT_DIAGONAL, INHERIT_OUTLINE, LOADING_BAR_W, LOADING_SEG_W, LOADING_STEPS,
+        MIN_WINDOW_WIDTH, PRINT_CARD_MIN_W, PRINT_CARD_PAD, PRINT_CARD_W, PRINT_CHROME_H,
+        PRINT_CONTROLS_H, PRINT_CONTROLS_MIN_W, PRINT_GAP, PRINT_MARGIN, PRINT_PAGER_H,
+        PRINT_PAGE_MAX_H, PRINT_PREVIEW_INSET, PRINT_PREVIEW_MIN_W, SENDING_DOT_CYCLE,
+        SETTINGS_CONTENT_MIN_W, SETTINGS_CONTENT_W, SETTINGS_GROUP_GAP, SETTINGS_PAD,
+        SETTINGS_ROW_CONFIRM_H, SETTINGS_ROW_H, SETTINGS_ROW_HINT_H, SETTINGS_ROW_TALL_H,
     };
     use crate::i18n::Lang;
     use crate::kiri::{Theme, Tokens};
@@ -6471,6 +6561,34 @@ mod tests {
         let home = chrome_rows(false, true);
         assert_eq!(home.above, crate::view::tab_strip_height());
         assert_eq!(home.below, 0.0, "o Início não ganha barra de estado");
+    }
+
+    /// O grupo de ferramenta (issue #274) mora no mesmo bloco que escoa:
+    /// sua largura sai do `Spec` do segmentado, a mesma fonte que o
+    /// `view()` pinta, por plataforma — 52/68/72 px (macOS/Windows/Linux),
+    /// dois segmentos de `control` mais o padding do trilho. A dobra é a
+    /// mesma de antes: abaixo de 880 o grupo inteiro sai com o segmento de
+    /// anotar, o piso de 700 não muda e nenhuma regra nova nasce.
+    #[test]
+    fn tool_group_width_comes_from_the_segment_spec_and_folds_with_annotation() {
+        use crate::kiri::Platform;
+        let expected = [
+            (Platform::MacOs, 52.0),
+            (Platform::Windows, 68.0),
+            (Platform::Linux, 72.0),
+        ];
+        for (platform, width) in expected {
+            assert_eq!(
+                tool_group_width(crate::kiri::Metrics::for_platform(platform)),
+                width,
+                "{platform:?}: dois segmentos de control mais o trilho"
+            );
+        }
+        // O custo cabe dentro do bloco que já escoa: em 880 o grupo
+        // inteiro entra, em 879 ele sai junto com o anotar.
+        assert!(annot_row_visible(ANNOT_ROW_MIN_WIDTH));
+        assert!(!annot_row_visible(ANNOT_ROW_MIN_WIDTH - 1.0));
+        assert_eq!(MIN_WINDOW_WIDTH, 700.0);
     }
 
     /// A janela tem piso e a faixa de comandos escoa antes de cortar a ponta
@@ -7159,15 +7277,18 @@ mod tests {
             !VIEW.contains(local),
             "sem dica local: o sítio chama o `ui::tooltip` direto"
         );
+        // 23 antes da ferramenta (issue #274): os verbos H/U/S/N foram
+        // quatro dicas em alvo para um `verb` com uma só — três sítios a
+        // menos, 20. Itens sobem de 8 para 10: os dois do grupo de ferramenta.
         assert_eq!(
             VIEW.matches(below).count(),
-            23,
+            20,
             "dicas penduradas em alvo, uma por sítio do `view.rs`"
         );
         assert_eq!(
             VIEW.matches(item).count(),
-            8,
-            "dicas de item de segmentado: pager 2, zoom 4, o `seg` da barra da seleção (quatro ícones) e o seletor de tema (três)"
+            10,
+            "dicas de item de segmentado: pager 2, zoom 4, o `seg` da barra da seleção, o seletor de tema (três) e o grupo de ferramenta (dois)"
         );
     }
 }
