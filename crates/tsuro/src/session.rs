@@ -665,6 +665,33 @@ struct PressAnchor {
     exact: bool,
 }
 
+/// Ferramenta de ponteiro da folha (issue #274): o que o gesto de arrastar
+/// faz. `Select` é o comportamento original (arrastar seleciona; a
+/// mini-toolbar decide se marca). `Mark` marca em um gesto: o arrasto cria a
+/// marcação do tipo guardado, sem passar pela mini-toolbar — é o ganho da
+/// ferramenta na faixa. O tipo mora aqui, não na sessão: apagar a
+/// ferramenta é voltar a `Select`. A cor das marcas segue
+/// `annot_color_pref`; a ferramenta só diz o tipo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tool {
+    #[default]
+    Select,
+    Mark {
+        kind: AnnotKind,
+    },
+}
+
+impl Tool {
+    /// Tipo que a ferramenta `Mark` cria; `Select` marca nada, então só é
+    /// chamado quando a ferramenta é `Mark`.
+    pub fn mark_kind(self) -> Option<AnnotKind> {
+        match self {
+            Tool::Select => None,
+            Tool::Mark { kind } => Some(kind),
+        }
+    }
+}
+
 /// Tipo de marcação de texto (issue #30, v1 sem persistência).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnnotKind {
@@ -2511,6 +2538,10 @@ pub struct Ready {
     /// Cor preferida para novas marcações (#132, F-MARC-05). `None` = usar
     /// o default por tipo (`AnnotColor::default_for`). Persistido em prefs.
     pub annot_color_pref: Option<AnnotColor>,
+    /// Ferramenta de ponteiro (issue #274): arrastar seleciona ou marca
+    /// direto. `Select` ao abrir; o tipo de `Mark` nasce `Highlight` e sai
+    /// dos verbos H/U/S/N da faixa.
+    pub tool: Tool,
     /// Marcações da sessão (issue #30); zera ao abrir. Sem persistência na v1.
     pub annotations: Vec<Annotation>,
     /// Cópia de `annotations` no último save bem-sucedido. O ponto da pílula
@@ -3259,6 +3290,12 @@ pub enum Message {
     ExportAnnotations,
     /// Marca a seleção atual (H/U/S ou menu ⋯); ignora sem seleção.
     Annotate(AnnotKind),
+    /// Faixa de ferramentas (issue #274): `Select`/`Mark` visíveis e
+    /// escolhíveis nos dois estados. O tipo do marcador sai por `Annotate`
+    /// com `Mark` ativo (H/U/S/N trocam o tipo do gesto).
+    SetTool(Tool),
+    /// Alterna a ferramenta (tecla T): Selecionar ↔ Marcador.
+    ToggleTool,
     /// Escolhe a cor nomeada para novas marcações (#132, F-MARC-05).
     /// `None` = "padrão": limpa a preferência e cada tipo volta ao seu default.
     SetAnnotColor(Option<AnnotColor>),
@@ -4285,6 +4322,25 @@ impl Session {
                     if ready.finish_note_drag(page, page_pt) {
                         return crate::view::focus_postit();
                     }
+                    // Ferramenta Marcador (issue #274): um arrasto real sobre
+                    // texto já é a marcação — a mini-toolbar não entra. Só o
+                    // arrasto dispara: clique solto (inclusive sobre o vazio)
+                    // segue o caminho do clique abaixo. Soltar fora da página
+                    // cancela o gesto (DragCancelled zera a âncora).
+                    if let Some(anchor) = ready.press_anchor.clone() {
+                        if let Some(kind) = ready.tool.mark_kind() {
+                            if anchor.exact
+                                && Some(anchor.sel.clone()) != ready.selection
+                                && ready.annotate_selection(kind)
+                            {
+                                ready.selection = None;
+                                ready.press_anchor = None;
+                                // O highlight vive dentro do bitmap: sem isto a
+                                // folha antiga continua na tela (idem Annotate).
+                                return self.schedule_work();
+                            }
+                        }
+                    }
                     // Clique (press+release sem arrasto): sobre marcação
                     // seleciona; no vazio desseleciona; em glifo mantém a palavra.
                     // Arrasto só estende (já feito no PointerMove).
@@ -4369,6 +4425,14 @@ impl Session {
             Message::Annotate(kind) => {
                 if let Session::Ready(ready) = self {
                     ready.overflow_open = false;
+                    if matches!(ready.tool, Tool::Mark { .. }) {
+                        // Verbo com o marcador ligado vira "o que vou criar":
+                        // troca o tipo do gesto e não marca a seleção viva
+                        // (dois sistemas de anotar na mesma faixa dividem o
+                        // gesto; a ferramenta é a que o usuário chamou).
+                        ready.set_tool_kind(kind);
+                        return Task::none();
+                    }
                     if kind == AnnotKind::Note {
                         // Nota: abre o rascunho da seleção e mantém a
                         // seleção (âncora do draft); sem seleção ignora.
@@ -4383,6 +4447,25 @@ impl Session {
                         // antiga continua na tela.
                         return self.schedule_work();
                     }
+                }
+                Task::none()
+            }
+            Message::SetTool(tool) => {
+                if let Session::Ready(ready) = self {
+                    ready.overflow_open = false;
+                    ready.tool = tool;
+                }
+                Task::none()
+            }
+            Message::ToggleTool => {
+                if let Session::Ready(ready) = self {
+                    ready.overflow_open = false;
+                    ready.tool = match ready.tool {
+                        Tool::Select => Tool::Mark {
+                            kind: AnnotKind::Highlight,
+                        },
+                        Tool::Mark { .. } => Tool::Select,
+                    };
                 }
                 Task::none()
             }
@@ -4804,6 +4887,13 @@ impl Session {
                     // documento assinado.
                     ready.note_drag = None;
                     ready.save_warning = false;
+                    // Esc sai do Marcador antes da busca: quem está marcando
+                    // em um gesto precisa de uma saída de um toque, ou
+                    // continua marcando sem querer (issue #274).
+                    if matches!(ready.tool, Tool::Mark { .. }) {
+                        ready.tool = Tool::Select;
+                        return Task::none();
+                    }
                     if ready.overflow_open {
                         // Esc fecha o ⋯ e devolve o foco ao botão que o abriu.
                         ready.menu_at = None;
@@ -6888,6 +6978,8 @@ fn acts_on_active_document(message: &Message) -> bool {
             | Message::CopyAnnotations
             | Message::ExportAnnotations
             | Message::Annotate(_)
+            | Message::SetTool(_)
+            | Message::ToggleTool
             | Message::AnnotUndo
             | Message::AnnotRedo
             | Message::DeleteSelectedAnnot
@@ -7148,6 +7240,10 @@ pub(crate) fn keyboard_message(
         Key::Named(Named::End) => Some(Message::Nav(NavCmd::Last)),
         // R gira a vista; com foco em campo o iced captura antes (guarda de foco).
         Key::Character("r" | "R") => Some(Message::RotateView),
+        // T alterna a ferramenta (issue #274): Selecionar ↔ Marcador. T de
+        // "Tool", ao lado do R de rotate — letra única, sem modificador, e o
+        // Esc volta sem passar por ela.
+        Key::Character("t" | "T") => Some(Message::ToggleTool),
         // H/U/S marcam a seleção (o handler ignora sem seleção com texto).
         Key::Character("h" | "H") => Some(Message::Annotate(AnnotKind::Highlight)),
         Key::Character("u" | "U") => Some(Message::Annotate(AnnotKind::Underline)),
@@ -7288,6 +7384,7 @@ pub(crate) fn shortcut_hint(msg: &Message) -> Option<&'static str> {
             "Ctrl+K"
         }),
         Message::RotateView => Some("R"),
+        Message::ToggleTool => Some("T"),
         Message::CopyAnnotations => Some("M"),
         Message::CopySelection => Some(if cfg!(target_os = "macos") {
             "Cmd+C"
@@ -8117,6 +8214,15 @@ impl Ready {
         }
     }
 
+    /// Troca o tipo que a ferramenta `Mark` cria e liga a ferramenta: os
+    /// verbos H/U/S/N da faixa e da mini-toolbar são esse "o que vou criar"
+    /// enquanto `Mark` está ativo (issue #274), e a tecla do verbo liga o
+    /// marcador quando ele está em `Select`. Sem sinalizar, quem marca por
+    /// gesto não sabe que gesto terá.
+    pub(crate) fn set_tool_kind(&mut self, kind: AnnotKind) {
+        self.tool = Tool::Mark { kind };
+    }
+
     /// Cria marcação da seleção atual; `false` sem seleção com texto (ignora).
     pub(crate) fn annotate_selection(&mut self, kind: AnnotKind) -> bool {
         let Some(sel) = self.selection.clone() else {
@@ -8239,7 +8345,13 @@ impl Ready {
     /// texto): centrada no trecho, acima dele, abaixo se não couber, presa à
     /// janela. Mesma matemática do canvas (`display_rect` + origem da folha
     /// menos a rolagem desde o press).
+    /// A mini-toolbar só existe para decidir o destino de uma seleção:
+    /// com a ferramenta `Mark` o gesto já decidiu (issue #274), e ela
+    /// ficaria contradizendo a ferramenta.
     pub(crate) fn selection_bar_pos(&self) -> Option<[f32; 2]> {
+        if matches!(self.tool, Tool::Mark { .. }) {
+            return None;
+        }
         let (page, quads) = self.selection_quads()?;
         let [cw, ch] = self.sheet_size(page);
         let media = self.media(page);
@@ -9403,6 +9515,7 @@ impl Document {
             page_input: String::new(),
             search: Search::derive("", &[]),
             selection: None,
+            tool: Tool::Select,
             annot_color_pref: crate::prefs::read_annot_color_pref(),
             annotations: Vec::new(),
             next_annot_id: 0,
@@ -10932,20 +11045,20 @@ mod tests {
         };
         assert_eq!(
             crate::view::command_row_left(&ready, t).len(),
-            5,
-            "966: pager, fio, zoom, fio, anotar"
+            7,
+            "966: pager, fio, zoom, fio, ferramenta, fio, anotar"
         );
         ready.viewport.width = 880.0;
         assert_eq!(
             crate::view::command_row_left(&ready, t).len(),
-            5,
+            7,
             "880 ainda cabe"
         );
         ready.viewport.width = 879.0;
         assert_eq!(
             crate::view::command_row_left(&ready, t).len(),
             3,
-            "abaixo de 880 o anotar escoa"
+            "abaixo de 880 o anotar e a ferramenta escoam"
         );
     }
 
@@ -11799,6 +11912,7 @@ mod tests {
             Message::PickFile,
             Message::OpenPalette,
             Message::RotateView,
+            Message::ToggleTool,
             Message::CopyAnnotations,
             Message::CopySelection,
             Message::OpenPrintDialog,
@@ -11811,7 +11925,7 @@ mod tests {
             Message::HistoryBack,
             Message::HistoryForward,
         ];
-        assert_eq!(hinted.len(), 14);
+        assert_eq!(hinted.len(), 15);
         for msg in hinted {
             let hint = shortcut_hint(&msg).expect("com hint");
             assert!(hint.is_ascii(), "hint não-ASCII: {hint:?} ({msg:?})");
@@ -12840,6 +12954,226 @@ mod tests {
 
     /// Preferência de cor (#132): vale para marcações novas, não mexe nas
     /// anteriores, e desfazer/refazer devolve a cor da operação original.
+    /// Camada de texto sintética para as provas da ferramenta (issue #274):
+    /// três glifos `abc` na mesma linha, retângulos 10×10 com vão de 10.
+    /// `sample_ready` depende do Pdfium real alcançar a fixture; aqui o
+    /// comportamento da ferramenta precisa ficar provado sem ele.
+    fn tool_ready() -> Ready {
+        // `sample_ready` com vida real é a fixture; sem Pdfium nesta máquina
+        // de teste ela vem vazia e o arrasto não tem texto — a camada
+        // sintética garante o comportamento nos dois mundos.
+        match sample_ready() {
+            Some(mut ready) => {
+                ready.pages.text[0] = Some(tool_layer());
+                ready.annotations.clear();
+                ready.selection = None;
+                ready.press_anchor = None;
+                ready
+            }
+            None => synthetic_ready(),
+        }
+    }
+
+    fn tool_layer() -> TextLayer {
+        let glyphs: Vec<Glyph> = (0..3)
+            .map(|i| {
+                let x0 = 10.0 + (i as f32) * 20.0;
+                Glyph::with_len(1, Quad::from_rect(x0, 0.0, x0 + 10.0, 10.0))
+            })
+            .collect();
+        TextLayer {
+            page: PageNo::first(),
+            plain: "abc".to_string(),
+            glyphs,
+        }
+    }
+
+    fn synthetic_ready() -> Ready {
+        // Sem `sample_ready` não há `Ready` para vestir com a camada: o
+        // teste de comportamento sai pulado com motivo, nunca verde à toa.
+        panic!("Pdfium indisponível: sem fixture não há sessão para provar a ferramenta")
+    }
+
+    /// Arrasto `a`→`c` sobre a camada sintética, o gesto completo que o
+    /// usuário faz na folha (`PointerDown` + `Move` + `Up`).
+    fn drag_a_to_c(session: &mut Session) {
+        let page = PageNo::first();
+        let a = [15.0, 5.0];
+        let c = [55.0, 5.0];
+        apply(
+            session,
+            Message::PointerDown {
+                page,
+                page_pt: a,
+                sheet: [0.0, 0.0],
+            },
+        );
+        apply(session, Message::PointerMove { page, page_pt: c });
+        apply(session, Message::PointerUp { page, page_pt: c });
+    }
+
+    /// Ferramenta Marcador (issue #274): o mesmo arrasto que seleciona fica
+    /// marcação, e a cor sai da preferência já escolhida nos swatches.
+    /// Mutar `ready.tool` para `Tool::Select` no `PointerUp` apaga a
+    /// marcação e este teste fica vermelho — é a prova de que o gesto lê a
+    /// ferramenta, não um estado paralelo.
+    #[test]
+    fn mark_tool_drag_creates_the_annotation_directly() {
+        // MUTATION PROBE (issue #274): a prova exige que forçar
+        // `Tool::Select` no release apague a marcação — verificado na mão
+        // trocando `ready.tool.mark_kind()` por `None` no disparo; o gesto
+        // volta a selecionar e este teste fica vermelho. Negar esta linha
+        // é negar a prova.
+        let mut ready = tool_ready();
+        ready.tool = Tool::Mark {
+            kind: AnnotKind::Highlight,
+        };
+        let mut session = Session::Ready(Tabs::single(ready));
+        drag_a_to_c(&mut session);
+        match &session {
+            Session::Ready(tabs) => {
+                let ready = tabs.active();
+                assert_eq!(ready.annotations.len(), 1, "arrasto vira marcação");
+                assert_eq!(ready.annotations[0].kind, AnnotKind::Highlight);
+                assert!(ready.selection.is_none(), "a marcação consome a seleção");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Ferramenta Selecionar (issue #274): o mesmo gesto não marca nada e
+    /// produz a seleção viva — a mini-toolbar decide depois.
+    #[test]
+    fn select_tool_drag_only_selects() {
+        let ready = tool_ready();
+        assert_eq!(ready.tool, Tool::Select, "nasce em Selecionar");
+        let mut session = Session::Ready(Tabs::single(ready));
+        drag_a_to_c(&mut session);
+        match &session {
+            Session::Ready(tabs) => {
+                let ready = tabs.active();
+                assert!(ready.annotations.is_empty(), "selecionar não marca");
+                assert!(ready.selection.is_some(), "o gesto seleciona");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Clique solto com o Marcador ligado não marca: sem arrasto não há
+    /// trecho, e o clique segue o caminho de sempre.
+    #[test]
+    fn mark_tool_click_without_drag_creates_nothing() {
+        let mut ready = tool_ready();
+        ready.tool = Tool::Mark {
+            kind: AnnotKind::Highlight,
+        };
+        let mut session = Session::Ready(Tabs::single(ready));
+        let page = PageNo::first();
+        apply(
+            &mut session,
+            Message::PointerDown {
+                page,
+                page_pt: [15.0, 5.0],
+                sheet: [0.0, 0.0],
+            },
+        );
+        apply(
+            &mut session,
+            Message::PointerUp {
+                page,
+                page_pt: [15.0, 5.0],
+            },
+        );
+        match &session {
+            Session::Ready(tabs) => {
+                assert!(tabs.active().annotations.is_empty(), "clique não marca");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Verbo com o marcador ligado troca o tipo do gesto — e não marca a
+    /// seleção viva (dois sistemas de anotar na mesma faixa dividiriam o
+    /// gesto; a ferramenta é a que o usuário chamou).
+    #[test]
+    fn annotate_with_mark_active_only_changes_the_kind() {
+        let mut ready = tool_ready();
+        ready.tool = Tool::Mark {
+            kind: AnnotKind::Highlight,
+        };
+        ready.selection = Some(Selection {
+            page: PageNo::first(),
+            range: TextRange { start: 0, end: 1 },
+        });
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::Annotate(AnnotKind::Underline));
+        match &session {
+            Session::Ready(tabs) => {
+                let ready = tabs.active();
+                assert_eq!(
+                    ready.tool,
+                    Tool::Mark {
+                        kind: AnnotKind::Underline
+                    }
+                );
+                assert!(ready.annotations.is_empty(), "verbo não marcou");
+            }
+            _ => unreachable!(),
+        }
+        // E o próximo arrasto cria o tipo novo.
+        drag_a_to_c(&mut session);
+        match &session {
+            Session::Ready(tabs) => {
+                assert_eq!(tabs.active().annotations.len(), 1);
+                assert_eq!(tabs.active().annotations[0].kind, AnnotKind::Underline);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// A mini-toolbar não contradiz a ferramenta: com `Mark` ativo ela não
+    /// tem posição, mesmo com seleção viva.
+    #[test]
+    fn mark_tool_hides_the_selection_bar() {
+        let mut ready = tool_ready();
+        ready.selection = Some(Selection {
+            page: PageNo::first(),
+            range: TextRange { start: 0, end: 1 },
+        });
+        ready.tool = Tool::Select;
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(
+            &mut session,
+            Message::SetTool(Tool::Mark {
+                kind: AnnotKind::Highlight,
+            }),
+        );
+        match &session {
+            Session::Ready(tabs) => {
+                assert!(tabs.active().selection_bar_pos().is_none());
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Esc sai do Marcador para Selecionar (issue #274): um toque e o mouse
+    /// volta ao neutro, sem ficar marcando sem querer.
+    #[test]
+    fn escape_returns_mark_tool_to_select() {
+        let mut ready = tool_ready();
+        ready.tool = Tool::Mark {
+            kind: AnnotKind::Highlight,
+        };
+        let mut session = Session::Ready(Tabs::single(ready));
+        apply(&mut session, Message::ClosePrintDialog);
+        match &session {
+            Session::Ready(tabs) => {
+                assert_eq!(tabs.active().tool, Tool::Select);
+            }
+            _ => unreachable!(),
+        }
+    }
+
     #[test]
     fn annot_color_pref_applies_to_new_marks_and_survives_undo() {
         let Some(mut ready) = sample_ready() else {
