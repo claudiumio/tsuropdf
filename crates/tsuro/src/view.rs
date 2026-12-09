@@ -18,6 +18,7 @@ use crate::page::{MediaBox, PageNo, Viewport};
 use crate::prefs::ThemePref;
 use crate::print::{PrintMarks, PrintOrientation, MAX_COPIES};
 use crate::search::Search;
+use crate::session::CachedSurface;
 #[cfg(target_os = "macos")]
 use crate::session::PermissionsState;
 use crate::session::{
@@ -5262,10 +5263,7 @@ fn single_pane(ready: &Ready, t: Tokens) -> Element<'_, Message> {
             ready,
             ready.visible,
             sw,
-            image(surface.image.clone())
-                .width(Length::Fixed(sw))
-                .height(Length::Fixed(sh))
-                .into(),
+            page_bitmap(surface, sw, sh, rotated),
             t,
         ),
         // Sem bitmap: caixa do tamanho da folha (mesma geometria do
@@ -5370,16 +5368,7 @@ fn doc_cell(ready: &Ready, page: PageNo, t: Tokens) -> Element<'_, Message> {
     let rotated = ready.rotated_media(page);
     let sh = sw * rotated.height.max(1.0) / rotated.width.max(1.0);
     let inner: Element<'_, Message> = match ready.page_surface(page) {
-        Some(surface) => with_marks(
-            ready,
-            page,
-            sw,
-            image(surface.image.clone())
-                .width(Length::Fixed(sw))
-                .height(Length::Fixed(sh))
-                .into(),
-            t,
-        ),
+        Some(surface) => with_marks(ready, page, sw, page_bitmap(surface, sw, sh, rotated), t),
         None => {
             let h = sh.max(1.0);
             container(
@@ -5708,6 +5697,45 @@ pub fn focus_postit() -> Task<Message> {
 
 /// Folha com overlay: imagem em tamanho fixo + canvas transparente da mesma
 /// medida (view e canvas dividem `cw`/`ch`, então o mapeamento alinha).
+/// Folha desenhada: bitmap da página inteira preenche a caixa; recorte ocupa
+/// só o pedaço que lhe toca, deslocado pela origem e cortado na borda da folha.
+fn page_bitmap<'a>(
+    surface: &CachedSurface,
+    sw: f32,
+    sh: f32,
+    rotated: MediaBox,
+) -> Element<'a, Message> {
+    let image = image(surface.image.clone());
+    if surface.is_full_page() {
+        return image
+            .width(Length::Fixed(sw))
+            .height(Length::Fixed(sh))
+            .into();
+    }
+    // Proporção tirada da escala do próprio bitmap: uma folha de outra escala
+    // (fallback) estica igual, e o recorte segue colado nela.
+    let px_per_pt = surface.scale.factor();
+    let full_w = (rotated.width * px_per_pt).max(1.0);
+    let full_h = (rotated.height * px_per_pt).max(1.0);
+    let fx = sw / full_w;
+    let fy = sh / full_h;
+    container(
+        image
+            .width(Length::Fixed(surface.tile.0 as f32 * fx))
+            .height(Length::Fixed(surface.tile.1 as f32 * fy)),
+    )
+    .width(Length::Fixed(sw))
+    .height(Length::Fixed(sh))
+    .padding(Padding {
+        top: (surface.origin.1 as f32 * fy).max(0.0),
+        right: 0.0,
+        bottom: 0.0,
+        left: (surface.origin.0 as f32 * fx).max(0.0),
+    })
+    .clip(true)
+    .into()
+}
+
 fn with_marks<'a>(
     ready: &Ready,
     page: PageNo,

@@ -297,7 +297,8 @@ fn bench_multiply_highlights(name: &str, engine: &PdfiumEngine) {
     for _ in 0..3 {
         let mut bitmap = surface.bitmap.clone();
         let start = Instant::now();
-        crate::session::multiply_highlights(&mut bitmap, media, 0, &inks);
+        let page_px = (bitmap.width, bitmap.height);
+        crate::session::multiply_highlights(&mut bitmap, media, 0, &inks, page_px, (0, 0));
         samples.push(start.elapsed());
     }
     line(name, "multiply_highlights_2x", stats(&samples));
@@ -446,6 +447,69 @@ fn bench_high_zoom(name: &str, engine: &PdfiumEngine) {
     }
 }
 
+/// O quadro que a sessão pede de verdade com zoom alto: a região calculada por
+/// `visible_region` (não um recorte sintético) contra a página inteira na mesma
+/// escala, e o visível esperando atrás de um 8× de segundo plano na worker.
+fn bench_session_frame(name: &str, path: &Path, engine: &PdfiumEngine) {
+    let (w, h) = (1600.0f32, 1000.0f32);
+    for factor in [4.0f32, 6.0, 8.0] {
+        let Some(full) = crate::session::bench::visible_frame(path, w, h, factor, false, 2) else {
+            continue;
+        };
+        let Some(tile) = crate::session::bench::visible_frame(path, w, h, factor, true, 3) else {
+            continue;
+        };
+        let (rw, rh) = tile.region.map(|r| (r.width, r.height)).unwrap_or((0, 0));
+        println!(
+            "bench,{name},session_frame_{factor}x,full_ms={:.1},full_mib={:.1},tile_ms={:.1},tile_mib={:.1},region={rw}x{rh}",
+            full.mean_ms,
+            full.bytes as f64 / 1_048_576.0,
+            tile.mean_ms,
+            tile.bytes as f64 / 1_048_576.0
+        );
+    }
+    // A troca que o usuário sente: o render visível atrás de um trabalho de
+    // segundo plano pesado (prévia a 8×) já na worker.
+    let scale = Scale::from_factor(8.0);
+    let page = PageNo::first();
+    let Some(region) = crate::session::bench::visible_frame(path, w, h, 8.0, true, 1)
+        .and_then(|frame| frame.region)
+    else {
+        return;
+    };
+    let mut behind = Vec::new();
+    for _ in 0..3 {
+        let heavy = engine.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = heavy.render_background(page, scale, 0);
+        });
+        std::thread::sleep(Duration::from_millis(2));
+        let start = Instant::now();
+        let _ = engine.render_region(page, scale, 0, region);
+        behind.push(start.elapsed());
+        let _ = handle.join();
+    }
+    line_extra(
+        name,
+        "session_visible_behind_8x_tile",
+        stats(&behind),
+        &format!("region={}x{}", region.width, region.height),
+    );
+    let mut behind = Vec::new();
+    for _ in 0..3 {
+        let heavy = engine.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = heavy.render_background(page, scale, 0);
+        });
+        std::thread::sleep(Duration::from_millis(2));
+        let start = Instant::now();
+        let _ = engine.render(page, scale, 0);
+        behind.push(start.elapsed());
+        let _ = handle.join();
+    }
+    line(name, "session_visible_behind_8x_full", stats(&behind));
+}
+
 /// RSS com N abas abertas, cada uma segurando 3 páginas na escala de leitura —
 /// o estado que o app mantém para abas em segundo plano. `accounted` é o que os
 /// dois caches de superfície somam; o resto do RSS é parse do Pdfium e bytes
@@ -474,7 +538,7 @@ fn bench_many_docs_rss(name: &str, path: &Path, docs: usize) {
 #[test]
 #[ignore = "bancada de desempenho; roda só com --ignored --nocapture"]
 fn perf_bench() {
-    println!("# tsuro perf bench — release, worker único, pdfium 8044");
+    println!("# tsuro perf bench — release, worker único, pdfium 8179");
     println!("# fixture,op,n,mean_ms,p50_ms,p95_ms,max_ms,...");
     for path in fixtures() {
         let name = path
@@ -505,6 +569,7 @@ fn perf_bench() {
         bench_open_side_costs(&name, &bytes);
         if name == "guia-folio.pdf" {
             bench_high_zoom(&name, &engine);
+            bench_session_frame(&name, &path, &engine);
         }
         drop(engine);
         bench_thumbnail(&name, &path);

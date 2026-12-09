@@ -22,7 +22,7 @@ use crate::kiri::Theme;
 use crate::kiri::Tokens;
 use crate::page::{
     Bitmap, EngineError, Glyph, MediaBox, Outline, OutlineItem, PageEngine, PageNo, PageSurface,
-    Quad, Scale, TextLayer, Viewport,
+    PixelRect, Quad, Scale, TextLayer, Viewport,
 };
 use crate::positions::{
     file_identity, find_position, read_positions, record_position, save_positions, DocPosition,
@@ -68,6 +68,15 @@ pub(crate) const ANNOT_ROW: f32 = 62.0;
 /// RGBA byte budget for neighbor/speculative page surfaces (`visible ± 1`).
 /// The mandatory visible-page bitmap at its current scale is excluded.
 const NEIGHBOR_CACHE_BUDGET: usize = 64 * 1024 * 1024;
+
+/// Teto do bitmap da página visível: acima disto só a região na tela é
+/// rasterizada (recorte por tile). 32 MiB ≈ A4 a 4×; a 8× a página inteira
+/// passaria de 120 MiB por bitmap.
+const VISIBLE_SURFACE_BUDGET: usize = 32 * 1024 * 1024;
+
+/// Margem do recorte em fração da tela: rolagem curta cai dentro do que já
+/// está rasterizado e não pede render novo.
+const TILE_MARGIN: f32 = 0.5;
 
 /// Teto de superfícies de todas as abas juntas. O teto por aba acima não
 /// limita N abas: oito documentos abertos somavam N × até 80 MiB. A aba ativa
@@ -422,15 +431,23 @@ pub(crate) fn display_rect(
 /// continua escura. Um banho com alpha faria o contrário — clarearia o texto
 /// sob a marca. O bitmap já chega girado do engine, e `display_rect` devolve o
 /// retângulo dele em pixels.
+/// `page_px` é o tamanho da página cheia nesta escala e `origin` onde o bitmap
+/// começa nela: num recorte o quad é mapeado no espaço da página e deslocado ao
+/// contrário, senão a tinta cairia no pedaço errado.
 pub(crate) fn multiply_highlights(
     bitmap: &mut Bitmap,
     media: MediaBox,
     rotation: u8,
     highlights: &[(u8, u8, u8, Quad)],
+    page_px: (u32, u32),
+    origin: (i32, i32),
 ) {
+    let (pw, ph) = (page_px.0 as f32, page_px.1 as f32);
     let (w, h) = (bitmap.width as f32, bitmap.height as f32);
     for &(mr, mg, mb, quad) in highlights {
-        let [x, y, rw, rh] = display_rect(quad, media, rotation, w, h);
+        let [x, y, rw, rh] = display_rect(quad, media, rotation, pw, ph);
+        let x = x - origin.0 as f32;
+        let y = y - origin.1 as f32;
         let x0 = x.max(0.0).min(w) as u32;
         let y0 = y.max(0.0).min(h) as u32;
         let x1 = (x + rw).clamp(0.0, w) as u32;
@@ -3025,6 +3042,11 @@ pub(crate) struct CachedSurface {
     pub scale: Scale,
     pub rotation: u8,
     pub image: image::Handle,
+    /// Origem do bitmap dentro da página cheia, em px do render. `(0, 0)` é a
+    /// página inteira; fora disso é um recorte.
+    pub origin: (i32, i32),
+    /// Tamanho do bitmap em px (para saber quanto ele cobre).
+    pub tile: (u32, u32),
     /// Impressão digital das marcas que foram multiplicadas dentro do bitmap
     /// (CLA-64): o highlight é rasterizado no bitmap, então a superfície só
     /// vale para o mesmo conjunto de marcas.
@@ -3044,6 +3066,8 @@ impl CachedSurface {
             scale: surface.scale,
             rotation: rotation & 3,
             image,
+            origin: surface.origin,
+            tile: (surface.bitmap.width, surface.bitmap.height),
             marks,
             rgba_bytes,
         }
@@ -3051,6 +3075,19 @@ impl CachedSurface {
 
     fn byte_size(&self) -> usize {
         self.rgba_bytes
+    }
+
+    /// Este bitmap já cobre a região pedida? Página inteira cobre tudo.
+    fn covers(&self, region: PixelRect) -> bool {
+        self.origin.0 <= region.left
+            && self.origin.1 <= region.top
+            && self.origin.0 + self.tile.0 as i32 >= region.left + region.width as i32
+            && self.origin.1 + self.tile.1 as i32 >= region.top + region.height as i32
+    }
+
+    /// O bitmap é a página inteira (nenhum recorte)?
+    pub(crate) fn is_full_page(&self) -> bool {
+        self.origin == (0, 0)
     }
 }
 
@@ -5533,6 +5570,8 @@ impl Session {
                         }
                     }
                 }
+                // A rolagem pode ter saído do recorte rasterizado: quem decide
+                // é `request_visible_render`, olhando o que já está na tela.
                 self.schedule_work()
             }
             Message::SetViewMode(mode) => {
@@ -7134,17 +7173,16 @@ fn render_task(
     scale: Scale,
     rotation: u8,
     background: bool,
+    region: Option<PixelRect>,
     doc_gen: u64,
     render_gen: u64,
 ) -> Task<Message> {
     Task::perform(
         async move {
-            match tokio::task::spawn_blocking(move || {
-                if background {
-                    engine.render_background(page, scale, rotation)
-                } else {
-                    engine.render(page, scale, rotation)
-                }
+            match tokio::task::spawn_blocking(move || match (background, region) {
+                (true, _) => engine.render_background(page, scale, rotation),
+                (false, Some(region)) => engine.render_region(page, scale, rotation, region),
+                (false, None) => engine.render(page, scale, rotation),
             })
             .await
             {
@@ -7980,7 +8018,30 @@ impl Ready {
         if let Some(media) = self.loaded_media(page) {
             let highlights = self.highlight_ink(page);
             if !highlights.is_empty() {
-                multiply_highlights(&mut surface.bitmap, media, rotation & 3, &highlights);
+                let page_px = if surface.origin == (0, 0) {
+                    (surface.bitmap.width, surface.bitmap.height)
+                } else {
+                    let media = if rotation & 1 == 1 {
+                        MediaBox {
+                            width: media.height,
+                            height: media.width,
+                        }
+                    } else {
+                        media
+                    };
+                    (
+                        (media.width * surface.scale.factor()).round() as u32,
+                        (media.height * surface.scale.factor()).round() as u32,
+                    )
+                };
+                multiply_highlights(
+                    &mut surface.bitmap,
+                    media,
+                    rotation & 3,
+                    &highlights,
+                    page_px,
+                    surface.origin,
+                );
             }
         }
         let marks = self.marks_fingerprint(page);
@@ -8104,10 +8165,16 @@ impl Ready {
     }
 
     /// Bitmap da página na escala atual, com stale-while-revalidate.
+    ///
+    /// O fallback só aceita página inteira: um recorte de outra escala, esticado
+    /// para caber na folha nova, mostraria um pedaço da página no lugar errado.
     pub(crate) fn page_surface(&self, page: PageNo) -> Option<&CachedSurface> {
         let scale = self.page_scale(page);
-        self.surface(page, scale)
-            .or_else(|| self.surfaces.fallback_for_page(page))
+        self.surface(page, scale).or_else(|| {
+            self.surfaces
+                .fallback_for_page(page)
+                .filter(|surface| surface.is_full_page())
+        })
     }
 
     /// Largura útil do documento: espelha `page_pane`/`ready_body` (view.rs).
@@ -9418,12 +9485,18 @@ impl Ready {
         let scale = self.page_scale(page);
         let rotation = self.view_rotation;
         let key = render_key(page, scale, rotation);
-        if self
+        let region = self.visible_region(page, scale, rotation);
+        // Um recorte já na tela basta enquanto cobre o que se vê agora; rolagem
+        // que sai dele pede bitmap novo, pintando o antigo até chegar.
+        if let Some(cached) = self
             .surfaces
             .get(page, scale, rotation, self.marks_fingerprint(page))
-            .is_some()
-            || self.failed.contains(&key)
         {
+            if region.is_none_or(|region| cached.covers(region)) {
+                return None;
+            }
+        }
+        if self.failed.contains(&key) {
             return None;
         }
         self.track_render(key);
@@ -9433,9 +9506,64 @@ impl Ready {
             scale,
             rotation,
             false,
+            region,
             self.open_gen,
             self.render_gen,
         ))
+    }
+
+    /// Região da página, em px do render, que precisa estar rasterizada para
+    /// preencher a moldura agora — `None` quando a página inteira cabe no
+    /// teto de memória e vale rasterizá-la de uma vez.
+    ///
+    /// Só sem giro: `set_origin` corta no espaço da página, não da vista
+    /// girada, então página girada continua inteira.
+    fn visible_region(&self, page: PageNo, scale: Scale, rotation: u8) -> Option<PixelRect> {
+        if rotation & 3 != 0 {
+            return None;
+        }
+        let rotated = self.rotated_media(page);
+        let full_w = (rotated.width * scale.factor()).round().max(1.0);
+        let full_h = (rotated.height * scale.factor()).round().max(1.0);
+        if (full_w * full_h) as usize * 4 <= VISIBLE_SURFACE_BUDGET {
+            return None;
+        }
+        // A folha é desenhada com `sw` pt e tem `full_w` px: daí o px por pt.
+        let sw = self.sheet_width(page);
+        if sw < 1.0 {
+            return None;
+        }
+        let px_per_pt = full_w / sw;
+        let stage = match self.view_mode {
+            ViewMode::Single => self.doc_stage_width(page),
+            ViewMode::Continuous => self.doc_stage_max_width(),
+        };
+        let page_left = DOC_PAD_X + (stage - 2.0 * DOC_PAD_X - sw).max(0.0) / 2.0;
+        let page_top = match self.view_mode {
+            ViewMode::Single => DOC_PAD_TOP,
+            ViewMode::Continuous => self.page_offset(page) + self.doc_cell_pad_top(page),
+        };
+        let pane_w = self.doc_content_width();
+        let pane_h = self.doc_content_height();
+        let seen_left = (self.doc_scroll_x - page_left).max(0.0);
+        let seen_top = (self.doc_scroll_y - page_top).max(0.0);
+        let margin_x = pane_w * TILE_MARGIN;
+        let margin_y = pane_h * TILE_MARGIN;
+        let left = ((seen_left - margin_x).max(0.0) * px_per_pt).floor();
+        let top = ((seen_top - margin_y).max(0.0) * px_per_pt).floor();
+        let right = (((seen_left + pane_w + margin_x) * px_per_pt).ceil()).min(full_w);
+        let bottom = (((seen_top + pane_h + margin_y) * px_per_pt).ceil()).min(full_h);
+        let width = (right - left).max(0.0) as u32;
+        let height = (bottom - top).max(0.0) as u32;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        Some(PixelRect {
+            left: left as i32,
+            top: top as i32,
+            width,
+            height,
+        })
     }
 
     fn request_speculative_render(&mut self) -> Option<Task<Message>> {
@@ -9471,6 +9599,7 @@ impl Ready {
             scale,
             rotation,
             true,
+            None,
             self.open_gen,
             self.render_gen,
         ))
@@ -9538,6 +9667,7 @@ impl Ready {
                 scale,
                 0,
                 true,
+                None,
                 self.open_gen,
                 self.render_gen,
             );
@@ -9865,6 +9995,53 @@ pub(crate) mod bench {
             });
         }
         tabs
+    }
+
+    /// Quadro de `width`×`height` da vista a `factor`: opcionalmente recortado
+    /// pela região que `visible_region` calcula. É o pedido que rolagem e zoom
+    /// fazem no app, com a geometria real da moldura.
+    pub(crate) struct Frame {
+        pub region: Option<crate::page::PixelRect>,
+        pub bytes: usize,
+        pub mean_ms: f64,
+    }
+
+    pub(crate) fn visible_frame(
+        path: &Path,
+        width: f32,
+        height: f32,
+        factor: f32,
+        tile: bool,
+        reps: usize,
+    ) -> Option<Frame> {
+        let bytes: Arc<[u8]> = std::fs::read(path).ok()?.into();
+        let mut ready = Document::from_bytes(OpenSource::Path(path.to_path_buf()), bytes).ok()?;
+        ready.viewport = crate::page::Viewport { width, height };
+        ready.render_scale = 1.0;
+        ready.zoom = super::Zoom::Manual(super::ZoomFactor::new(factor));
+        let page = ready.visible;
+        let scale = ready.page_scale(page);
+        let region = ready.visible_region(page, scale, 0);
+        let region = if tile { region } else { None };
+        let mut total = 0.0;
+        let mut bytes_out = 0;
+        let mut n = 0;
+        for _ in 0..reps.max(1) {
+            let start = std::time::Instant::now();
+            let surface = match region {
+                Some(region) => ready.engine.render_region(page, scale, 0, region),
+                None => ready.engine.render(page, scale, 0),
+            }
+            .ok()?;
+            total += start.elapsed().as_secs_f64() * 1e3;
+            bytes_out = surface.bitmap.rgba.len();
+            n += 1;
+        }
+        Some(Frame {
+            region,
+            bytes: bytes_out,
+            mean_ms: total / n as f64,
+        })
     }
 
     /// Bytes RGBA segurados pelos dois caches de superfície de todas as abas.
@@ -16620,6 +16797,129 @@ mod tests {
     /// Documento aberto com o texto da 1ª página já chegado: a abertura só
     /// traz o tamanho, e o `PageData` vem depois do primeiro render. Os
     /// testes de seleção e notas partem desse estado.
+    #[test]
+    fn visible_region_crops_only_past_the_memory_budget() {
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        ready.viewport = Viewport {
+            width: 1600.0,
+            height: 1000.0,
+        };
+        ready.render_scale = 1.0;
+        let page = PageNo::first();
+        // 100%: a página inteira cabe no teto de superfície — render cheio.
+        ready.zoom = Zoom::Manual(ZoomFactor::new(1.0));
+        let scale = ready.page_scale(page);
+        assert!(ready.visible_region(page, scale, 0).is_none());
+        // 8×: a página passaria de 120 MiB; só a moldura (mais meia tela de
+        // margem) é rasterizada, dentro dos limites da página.
+        ready.zoom = Zoom::Manual(ZoomFactor::new(8.0));
+        let scale = ready.page_scale(page);
+        let region = ready.visible_region(page, scale, 0).expect("recorte a 8×");
+        let rotated = ready.rotated_media(page);
+        let full_w = (rotated.width * scale.factor()).round() as i32;
+        let full_h = (rotated.height * scale.factor()).round() as i32;
+        assert!(region.left >= 0 && region.top >= 0);
+        assert!(region.left + region.width as i32 <= full_w);
+        assert!(region.top + region.height as i32 <= full_h);
+        assert!(
+            (region.width as i32) < full_w / 2,
+            "o recorte é a janela, não a página"
+        );
+        let area = region.width as usize * region.height as usize * 4;
+        assert!(area <= VISIBLE_SURFACE_BUDGET);
+        // O recorte cobre a moldura na escala em que a vista a desenha.
+        let px_per_pt = full_w as f32 / ready.sheet_width(page);
+        assert!(
+            region.width as f32 / px_per_pt >= ready.doc_content_width(),
+            "recorte menor que a moldura deixaria faixa sem bitmap"
+        );
+        // Página girada não recorta: `set_origin` corta no espaço da página,
+        // não da vista girada.
+        assert!(ready.visible_region(page, scale, 1).is_none());
+        // Rolagem desce a origem do recorte junto com a vista.
+        ready.doc_scroll_y = 2000.0;
+        let below = ready
+            .visible_region(page, scale, 0)
+            .expect("recorte rolado");
+        assert!(below.top > region.top);
+    }
+
+    /// Página 400×600 px numa escala: um recorte começa em (100, 200), então o
+    /// highlight mapeado na página precisa cair deslocado no bitmap do tile.
+    #[test]
+    fn cropped_highlight_lands_at_the_tile_offset() {
+        let media = MediaBox {
+            width: 400.0,
+            height: 600.0,
+        };
+        let quad = Quad::from_rect(120.0, 320.0, 180.0, 380.0);
+        let inks = [(255u8, 214u8, 10u8, quad)];
+        let blue =
+            |bitmap: &Bitmap, x: u32, y: u32| bitmap.rgba[(y * bitmap.width + x) as usize * 4 + 2];
+        let tile = |origin: (i32, i32), w: u32, h: u32| {
+            let mut bitmap = Bitmap {
+                width: w,
+                height: h,
+                rgba: vec![255; (w * h * 4) as usize],
+            };
+            multiply_highlights(&mut bitmap, media, 0, &inks, (400, 600), origin);
+            bitmap
+        };
+        // Página inteira: tinta em (120..180, 220..280) na tela.
+        let full = tile((0, 0), 400, 600);
+        assert_eq!(blue(&full, 150, 250), 10);
+        assert_eq!(blue(&full, 10, 10), 255);
+        // Recorte em (100, 200): a mesma tinta aparece em (20..80, 20..80).
+        let crop = tile((100, 200), 200, 200);
+        assert_eq!(blue(&crop, 40, 40), 10);
+        assert_eq!(blue(&crop, 10, 10), 255);
+        assert_eq!(blue(&crop, 150, 150), 255);
+    }
+
+    #[test]
+    fn cached_tile_covers_only_what_it_painted() {
+        let tile = |origin: (i32, i32), w: u32, h: u32| CachedSurface {
+            scale: Scale::from_factor(1.0),
+            rotation: 0,
+            image: image::Handle::from_rgba(w, h, vec![0; (w * h * 4) as usize]),
+            origin,
+            tile: (w, h),
+            marks: 0,
+            rgba_bytes: (w * h * 4) as usize,
+        };
+        let full = tile((0, 0), 4000, 6000);
+        assert!(full.is_full_page());
+        assert!(full.covers(PixelRect {
+            left: 0,
+            top: 0,
+            width: 4000,
+            height: 6000
+        }));
+        let crop = tile((800, 1200), 1600, 1000);
+        assert!(!crop.is_full_page());
+        assert!(crop.covers(PixelRect {
+            left: 900,
+            top: 1300,
+            width: 1000,
+            height: 800
+        }));
+        // Rolagem que sai do recorte pintado pede bitmap novo.
+        assert!(!crop.covers(PixelRect {
+            left: 2100,
+            top: 1300,
+            width: 1000,
+            height: 800
+        }));
+        assert!(!crop.covers(PixelRect {
+            left: 0,
+            top: 0,
+            width: 1000,
+            height: 800
+        }));
+    }
+
     fn sample_ready() -> Option<Ready> {
         let path = sample_pdf();
         let bytes = std::fs::read(&path).ok()?;
