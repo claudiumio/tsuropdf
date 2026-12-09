@@ -2672,9 +2672,6 @@ pub struct Ready {
     /// O X só o salto de marcação lê (mostrar trecho numa folha ampliada).
     pub doc_scroll_x: f32,
     pub doc_scroll_y: f32,
-    /// Sentido da última rolagem (−1 sobe, 1 desce): o recorte leva uma tela a
-    /// mais para esse lado, e o próximo passo cai dentro do que já foi pintado.
-    scroll_dir: f32,
     recents: Vec<PathBuf>,
     /// Marcadores pessoais do documento (#134, F-MARC-07); carregados ao abrir.
     bookmarks: Vec<crate::bookmarks::Bookmark>,
@@ -5562,13 +5559,6 @@ impl Session {
             }
             Message::DocScrolled { x, y } => {
                 if let Session::Ready(ready) = self {
-                    ready.scroll_dir = if y > ready.doc_scroll_y {
-                        1.0
-                    } else if y < ready.doc_scroll_y {
-                        -1.0
-                    } else {
-                        ready.scroll_dir
-                    };
                     ready.doc_scroll_x = x;
                     ready.doc_scroll_y = y;
                     if ready.view_mode == ViewMode::Continuous {
@@ -8196,7 +8186,7 @@ impl Ready {
     /// escala, esticado para a folha nova, cairia no lugar errado.
     pub(crate) fn page_surface(&self, page: PageNo) -> Option<&CachedSurface> {
         let scale = self.page_scale(page);
-        let needed = self.visible_region(page, scale, self.view_rotation);
+        let needed = self.pane_region(page, scale, self.view_rotation);
         self.surface(page, scale)
             .filter(|surface| needed.is_none_or(|needed| surface.covers(needed)))
             .or_else(|| {
@@ -9514,14 +9504,15 @@ impl Ready {
         let scale = self.page_scale(page);
         let rotation = self.view_rotation;
         let key = render_key(page, scale, rotation);
+        // A cobertura é medida pelo que a moldura mostra; o render pede a mesma
+        // área com folga. Igualar as duas faria o tile cair a cada passo.
+        let seen = self.pane_region(page, scale, rotation);
         let region = self.visible_region(page, scale, rotation);
-        // Um recorte já na tela basta enquanto cobre o que se vê agora; rolagem
-        // que sai dele pede bitmap novo, pintando o antigo até chegar.
         if let Some(cached) = self
             .surfaces
             .get(page, scale, rotation, self.marks_fingerprint(page))
         {
-            if region.is_none_or(|region| cached.covers(region)) {
+            if seen.is_none_or(|seen| cached.covers(seen)) {
                 return None;
             }
         }
@@ -9541,13 +9532,29 @@ impl Ready {
         }))
     }
 
-    /// Região da página, em px do render, que precisa estar rasterizada para
-    /// preencher a moldura agora — `None` quando a página inteira cabe no
-    /// teto de memória e vale rasterizá-la de uma vez.
-    ///
-    /// Só sem giro: `set_origin` corta no espaço da página, não da vista
-    /// girada, então página girada continua inteira.
+    /// Região pedida ao motor, em px do render: a moldura mais `TILE_MARGIN` de
+    /// folga em cada lado, para a rolagem curta já cair no que está pintado.
+    /// `None` quando a página inteira cabe no teto de memória e vale
+    /// rasterizá-la de uma vez — e quando a vista está girada, porque
+    /// `set_origin` corta no espaço da página, não no da vista girada.
     fn visible_region(&self, page: PageNo, scale: Scale, rotation: u8) -> Option<PixelRect> {
+        self.frame_region(page, scale, rotation, TILE_MARGIN)
+    }
+
+    /// Região que a moldura mostra agora, sem folga: é o que o bitmap em cache
+    /// precisa cobrir para continuar na tela. Comparar a cobertura com a região
+    /// com folga descartaria o tile a cada passo de rolagem.
+    fn pane_region(&self, page: PageNo, scale: Scale, rotation: u8) -> Option<PixelRect> {
+        self.frame_region(page, scale, rotation, 0.0)
+    }
+
+    fn frame_region(
+        &self,
+        page: PageNo,
+        scale: Scale,
+        rotation: u8,
+        margin: f32,
+    ) -> Option<PixelRect> {
         if rotation & 3 != 0 {
             return None;
         }
@@ -9576,16 +9583,12 @@ impl Ready {
         let pane_h = self.doc_content_height();
         let seen_left = (self.doc_scroll_x - page_left).max(0.0);
         let seen_top = (self.doc_scroll_y - page_top).max(0.0);
-        let margin_x = pane_w * TILE_MARGIN;
-        let margin_y = pane_h * TILE_MARGIN;
-        // Uma tela a mais no sentido da rolagem: PgDn, roda e clique no sumário
-        // caem dentro do que já vai ser pintado, em vez de esperar um render.
-        let lead_down = (pane_h * self.scroll_dir).clamp(0.0, pane_h);
-        let lead_up = (-pane_h * self.scroll_dir).clamp(0.0, pane_h);
+        let margin_x = pane_w * margin;
+        let margin_y = pane_h * margin;
         let left = ((seen_left - margin_x).max(0.0) * px_per_pt).floor();
-        let top = ((seen_top - margin_y - lead_up).max(0.0) * px_per_pt).floor();
+        let top = ((seen_top - margin_y).max(0.0) * px_per_pt).floor();
         let right = (((seen_left + pane_w + margin_x) * px_per_pt).ceil()).min(full_w);
-        let bottom = (((seen_top + pane_h + margin_y + lead_down) * px_per_pt).ceil()).min(full_h);
+        let bottom = (((seen_top + pane_h + margin_y) * px_per_pt).ceil()).min(full_h);
         let width = (right - left).max(0.0) as u32;
         let height = (bottom - top).max(0.0) as u32;
         if width == 0 || height == 0 {
@@ -9817,7 +9820,6 @@ impl Document {
             pages_scroll_y: 0.0,
             doc_scroll_x: 0.0,
             doc_scroll_y: 0.0,
-            scroll_dir: 0.0,
             recents: Vec::new(),
             bookmarks: {
                 // Store ilegível não impede abrir o PDF: só some a lista.
@@ -16879,18 +16881,13 @@ mod tests {
             .visible_region(page, scale, 0)
             .expect("recorte rolado");
         assert!(below.top > region.top);
-        // No sentido do movimento o recorte leva uma tela a mais: descendo, o
-        // fim desce; subindo, o começo sobe. O salto cai dentro do pintado.
-        ready.scroll_dir = 1.0;
-        let down = ready.visible_region(page, scale, 0).expect("recorte");
-        ready.scroll_dir = -1.0;
-        let up = ready.visible_region(page, scale, 0).expect("recorte");
-        assert!(up.top < down.top, "subindo, a margem cresce por cima");
-        assert!(
-            down.top + down.height as i32 > up.top + up.height as i32,
-            "descendo, a margem cresce por baixo"
-        );
-        ready.scroll_dir = 0.0;
+        // Rolagem curta não muda o que a moldura pede em tamanho: o tile pintado
+        // continua cobrindo, e não há render novo nem piscada de placeholder.
+        let mut curto = ready.clone();
+        curto.doc_scroll_y += 50.0;
+        let curto_region = curto.visible_region(page, scale, 0).expect("recorte");
+        assert_eq!(curto_region.width, below.width);
+        assert_eq!(curto_region.height, below.height);
     }
 
     /// Página 400×600 px numa escala: o highlight é mapeado no espaço da página
@@ -17068,9 +17065,27 @@ mod tests {
             },
         );
         assert!(ready.visible_surface().is_some(), "o tile cobre a moldura");
+        // Rolagem curta (50 px) e a folga de meia tela: o tile segue servindo e
+        // nenhum render novo é pedido — sem piscada de placeholder a cada passo.
+        for step in [50.0f32, 300.0] {
+            ready.doc_scroll_y += step;
+            assert!(
+                ready.visible_surface().is_some(),
+                "rolagem de {step} px não descarta o tile"
+            );
+            assert!(
+                ready.request_visible_render().is_none(),
+                "rolagem de {step} px não pede render novo"
+            );
+        }
+        ready.doc_scroll_y -= 350.0;
         // Salto de três telas: o recorte fica para trás e não é repintado torto.
         ready.doc_scroll_y += 3000.0;
         assert!(ready.visible_surface().is_none(), "tile velho não serve");
+        assert!(
+            ready.request_visible_render().is_some(),
+            "o salto pede o quadro novo"
+        );
         // Outra escala também não reaproveita o recorte como página inteira.
         ready.doc_scroll_y = 0.0;
         assert!(ready.visible_surface().is_some());
