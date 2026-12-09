@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, LazyLock};
+use std::sync::{mpsc, Arc, Condvar, LazyLock, Mutex};
 
 use pdfium_render::prelude::*;
 use unicode_normalization::UnicodeNormalization;
@@ -63,8 +63,64 @@ impl std::fmt::Debug for PdfiumEngine {
     }
 }
 
+#[derive(Default)]
 struct Shared {
-    requests: mpsc::Sender<Request>,
+    queue: Mutex<Queue>,
+    ready: Condvar,
+}
+
+/// Fila da worker em duas classes. A ordem dentro de cada classe é a de
+/// chegada; a classe decide quem sai primeiro, porque a worker é uma só e o
+/// que está na tela não pode esperar prévia de miniatura ou de vizinho.
+#[derive(Default)]
+struct Queue {
+    visible: VecDeque<Request>,
+    background: VecDeque<Request>,
+    /// O dono da fila caiu: a worker termina em vez de esperar para sempre.
+    closed: bool,
+}
+
+impl Shared {
+    fn send(&self, request: Request) {
+        let mut queue = self.lock();
+        if request.is_background() {
+            queue.background.push_back(request);
+        } else {
+            queue.visible.push_back(request);
+        }
+        drop(queue);
+        self.ready.notify_one();
+    }
+
+    /// Próximo pedido da worker: visível primeiro, segundo plano depois.
+    /// Bloqueia enquanto não houver nenhum dos dois.
+    fn next(&self) -> Option<Request> {
+        let mut queue = self.lock();
+        loop {
+            if let Some(request) = queue
+                .visible
+                .pop_front()
+                .or_else(|| queue.background.pop_front())
+            {
+                return Some(request);
+            }
+            if queue.closed {
+                return None;
+            }
+            queue = self.ready.wait(queue).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.lock().closed = true;
+        self.ready.notify_one();
+    }
 }
 
 enum Request {
@@ -109,6 +165,9 @@ enum Request {
         scale: Scale,
         /// Quartos de volta horários da vista (0..=3); impressão usa 0.
         rotation: u8,
+        /// Prévia de página fora da tela (vizinho, miniatura): sai da fila
+        /// depois de tudo o que o usuário está esperando ver.
+        background: bool,
         reply: mpsc::Sender<Result<PageSurface, EngineError>>,
     },
     /// Lê o outline (bookmarks) do documento. Read-only: não altera o
@@ -135,6 +194,18 @@ enum Request {
     },
 }
 
+impl Request {
+    /// Segundo plano: prévia de cartão do Início e render de página fora da
+    /// tela. Tudo o mais é pedido de quem está esperando ver a página.
+    fn is_background(&self) -> bool {
+        match self {
+            Request::Thumbnail { .. } => true,
+            Request::Render { background, .. } => *background,
+            _ => false,
+        }
+    }
+}
+
 /// Dono do único `Pdfium` do processo: num `static`, o empréstimo que os
 /// `PdfDocument` fazem dele é `'static` — então os documentos podem morar num
 /// mapa em vez de morrer no fim de cada requisição.
@@ -153,12 +224,13 @@ unsafe impl Sync for Library {}
 /// Worker do processo: nasce no primeiro `open` e vive até o processo acabar
 /// (uma `Pdfium` por processo — ver o comentário de `PdfiumEngine`).
 static WORKER: LazyLock<Arc<Shared>> = LazyLock::new(|| {
-    let (requests, incoming) = mpsc::channel::<Request>();
+    let shared = Arc::new(Shared::default());
+    let worker = shared.clone();
     std::thread::Builder::new()
         .name("tsuro-pdfium".into())
-        .spawn(move || serve(incoming))
+        .spawn(move || serve(&worker))
         .expect("não foi possível iniciar a thread do motor PDF");
-    Arc::new(Shared { requests })
+    shared
 });
 
 /// A biblioteca do processo. O erro do bind é cacheado junto: sem Pdfium
@@ -196,10 +268,10 @@ fn static_bytes(bytes: &Arc<[u8]>) -> &'static [u8] {
 
 /// Corpo da worker: a `Pdfium` do processo (static) e um `PdfDocument` por
 /// aba, identificado pelo `doc_id` que a worker mesma distribui.
-fn serve(incoming: mpsc::Receiver<Request>) {
+fn serve(shared: &Shared) {
     let mut documents: HashMap<u64, LiveDoc> = HashMap::new();
     let mut next_id = 1u64;
-    for request in incoming {
+    while let Some(request) = shared.next() {
         match request {
             Request::Open { bytes, reply } => {
                 let pdfium = match LIBRARY.as_ref() {
@@ -265,6 +337,8 @@ fn serve(incoming: mpsc::Receiver<Request>) {
                 page,
                 scale,
                 rotation,
+                // A classe já foi gasta ao entrar na fila.
+                background: _,
                 reply,
             } => {
                 let _ = reply.send(with_doc(&documents, doc_id, |doc| {
@@ -342,10 +416,7 @@ impl PdfiumEngine {
         make: impl FnOnce(mpsc::Sender<Result<T, EngineError>>) -> Request,
     ) -> Result<T, EngineError> {
         let (tx, rx) = mpsc::channel();
-        self.worker
-            .requests
-            .send(make(tx))
-            .map_err(|_| EngineError(WORKER_GONE.into()))?;
+        self.worker.send(make(tx));
         rx.recv().map_err(|_| EngineError(WORKER_GONE.into()))?
     }
 
@@ -363,15 +434,12 @@ impl PdfiumEngine {
     /// aba: o arquivo é lido sob demanda e fechado em seguida.
     pub fn thumbnail(path: &Path, width: u32, aspect: f32) -> Result<Bitmap, EngineError> {
         let (reply, answer) = mpsc::channel();
-        worker()
-            .requests
-            .send(Request::Thumbnail {
-                path: path.to_path_buf(),
-                width,
-                aspect,
-                reply,
-            })
-            .map_err(|_| EngineError(WORKER_GONE.into()))?;
+        worker().send(Request::Thumbnail {
+            path: path.to_path_buf(),
+            width,
+            aspect,
+            reply,
+        });
         answer.recv().map_err(|_| EngineError(WORKER_GONE.into()))?
     }
 
@@ -420,7 +488,7 @@ impl PdfiumEngine {
     /// memória. Depois disto qualquer pedido deste motor falha — os clones
     /// (`Ready` é `Clone`) apontam para o mesmo `doc_id`.
     pub fn close(&self) {
-        let _ = self.worker.requests.send(Request::Close {
+        self.worker.send(Request::Close {
             doc_id: self.doc_id,
         });
     }
@@ -433,10 +501,7 @@ impl PageEngine for PdfiumEngine {
     fn open(bytes: Arc<[u8]>) -> Result<Self, EngineError> {
         let worker = worker();
         let (reply, answer) = mpsc::channel();
-        worker
-            .requests
-            .send(Request::Open { bytes, reply })
-            .map_err(|_| EngineError(WORKER_GONE.into()))?;
+        worker.send(Request::Open { bytes, reply });
         let (doc_id, page_count) = answer
             .recv()
             .map_err(|_| EngineError(WORKER_GONE.into()))??;
@@ -467,6 +532,23 @@ impl PageEngine for PdfiumEngine {
             page,
             scale,
             rotation,
+            background: false,
+            reply,
+        })
+    }
+
+    fn render_background(
+        &self,
+        page: PageNo,
+        scale: Scale,
+        rotation: u8,
+    ) -> Result<PageSurface, EngineError> {
+        self.call(|reply| Request::Render {
+            doc_id: self.doc_id,
+            page,
+            scale,
+            rotation,
+            background: true,
             reply,
         })
     }
@@ -1173,6 +1255,31 @@ mod tests {
     fn engine_handle_is_send_sync_for_tasks() {
         // A sessão move clones do engine para `Task::perform` + `spawn_blocking`.
         assert_send_sync::<PdfiumEngine>();
+    }
+
+    #[test]
+    fn queue_serves_visible_before_queued_background() {
+        let shared = Shared::default();
+        let (reply, _answers) = mpsc::channel();
+        let render = |background: bool| Request::Render {
+            doc_id: 1,
+            page: PageNo::first(),
+            scale: Scale::from_factor(1.0),
+            rotation: 0,
+            background,
+            reply: reply.clone(),
+        };
+        for _ in 0..3 {
+            shared.send(render(true));
+        }
+        shared.send(render(false));
+        let first = shared.next().expect("primeiro da fila");
+        assert!(!first.is_background(), "o visível furou a fila");
+        // Dentro da classe a ordem é a de chegada.
+        for _ in 0..3 {
+            let next = shared.next().expect("segundo plano");
+            assert!(next.is_background());
+        }
     }
 
     /// Fixture de `scripts/generate_samples.py` (`public/samples/` é read-only:

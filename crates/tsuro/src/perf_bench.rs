@@ -365,7 +365,7 @@ fn bench_priority_latency(name: &str, engine: &PdfiumEngine) {
     for _ in 0..3 {
         let heavy = engine.clone();
         let handle = std::thread::spawn(move || {
-            let _ = heavy.render(page, Scale::from_factor(8.0), 0);
+            let _ = heavy.render_background(page, Scale::from_factor(8.0), 0);
         });
         std::thread::sleep(Duration::from_millis(2));
         let start = Instant::now();
@@ -384,7 +384,7 @@ fn bench_priority_latency(name: &str, engine: &PdfiumEngine) {
             for _ in 0..depth {
                 let queued = engine.clone();
                 backlog.push(std::thread::spawn(move || {
-                    let _ = queued.render(page, Scale::from_factor(1.0), 0);
+                    let _ = queued.render_background(page, Scale::from_factor(1.0), 0);
                 }));
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -410,7 +410,7 @@ fn bench_priority_latency(name: &str, engine: &PdfiumEngine) {
 fn bench_many_docs_rss(name: &str, path: &Path, docs: usize) {
     std::thread::sleep(Duration::from_millis(200));
     let baseline = rss_mib();
-    let Some(tabs) = crate::session::bench::tabs_with_pages(path, docs, 3, 1.5) else {
+    let Some(mut tabs) = crate::session::bench::tabs_with_pages(path, docs, 3, 1.5) else {
         println!("bench,{name},many_docs_rss,UNAVAILABLE");
         return;
     };
@@ -418,6 +418,12 @@ fn bench_many_docs_rss(name: &str, path: &Path, docs: usize) {
     println!(
         "bench,{name},many_docs_rss,documents={docs},accounted_mib={:.1},baseline_mib={baseline},now_mib={}",
         accounted as f64 / 1_048_576.0,
+        rss_mib()
+    );
+    let capped = crate::session::bench::enforce_surface_budget(&mut tabs);
+    println!(
+        "bench,{name},many_docs_rss_capped,documents={docs},accounted_mib={:.1},now_mib={}",
+        capped as f64 / 1_048_576.0,
         rss_mib()
     );
 }
@@ -458,6 +464,7 @@ fn perf_bench() {
         bench_thumbnail(&name, &path);
         if name == "guia-folio.pdf" {
             bench_many_docs_rss(&name, &path, 8);
+            bench_many_docs_rss(&name, &path, 64);
         }
     }
 }
