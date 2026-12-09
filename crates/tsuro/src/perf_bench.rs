@@ -273,7 +273,7 @@ fn bench_open_side_costs(name: &str, bytes: &[u8]) {
         analysis.push(start.elapsed());
 
         let start = Instant::now();
-        let _ = std::hint::black_box(crate::recovery::content_hash(std::hint::black_box(bytes)));
+        let _ = std::hint::black_box(crate::content::content_hash(std::hint::black_box(bytes)));
         hash.push(start.elapsed());
     }
     line(name, "signature_analysis", stats(&analysis));

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use iced::clipboard;
@@ -16,6 +16,7 @@ use crate::browse::{
     display_path, drop_recent, is_pdf, list_path, load_recents, merge_recents, parent_of,
     push_recent, read_recents, save_recents, EmptyState, FsEntry, Thumb,
 };
+use crate::content::{content_hash, ContentId};
 use crate::engine::PdfiumEngine;
 use crate::i18n::Lang;
 use crate::kiri::Theme;
@@ -26,14 +27,15 @@ use crate::page::{
     PixelRect, Quad, Scale, TextLayer, Viewport,
 };
 use crate::positions::{
-    file_identity, find_position, read_positions, record_position, save_positions, DocPosition,
+    content_candidates, file_identity, find_position, migrate_position, read_positions,
+    record_position, save_positions, DocPosition,
 };
 use crate::prefs::{read_lang, read_theme_pref, save_lang, save_theme_pref, ThemePref};
 use crate::print::{
     print_selection_pdf, print_source, write_and_open_print_pdf, PrintMarks, PrintOrientation,
     PrintRange, PrintSelection, MAX_COPIES,
 };
-use crate::recovery::{self, Abandoned, Checkpoint, CheckpointJob, ContentId, Journal};
+use crate::recovery::{self, Abandoned, Checkpoint, CheckpointJob, Journal};
 use crate::search::Search;
 use crate::spool::{list_printers, spool_pdf, PrinterInfo};
 use crate::update::{self, release_version, UpdateError};
@@ -922,6 +924,13 @@ impl RecoveryState {
             Self::Incompativel(other)
         }
     }
+}
+
+/// Posições de outras instâncias com o mesmo conteúdo (#140), mais recente
+/// primeiro. Nunca aplicada sem escolha do usuário.
+#[derive(Debug, Clone)]
+pub(crate) struct PositionOffer {
+    pub candidates: Vec<(PathBuf, DocPosition)>,
 }
 
 impl Ready {
@@ -2734,6 +2743,9 @@ pub struct Ready {
     /// Diário antigo esperando a adoção (só depois do primeiro checkpoint próprio).
     adopt: Option<Abandoned>,
     pub(crate) recovery: RecoveryState,
+    /// Oferta de retomada por conteúdo (#140): posições de outras cópias do
+    /// mesmo arquivo. Vive só na memória e some ao aceitar ou descartar.
+    pub(crate) position_offer: Option<PositionOffer>,
     /// Confirmação do descarte no cartão de recuperação (`Descartar pede confirmação`).
     pub(crate) discard_ask: bool,
     /// Última gravação do diário falhou: linha de aviso, independente do cartão.
@@ -3437,6 +3449,10 @@ pub enum Message {
     RecoveryDiscardAsk(bool),
     RecoveryDiscardConfirm,
     RecoveryLater,
+    /// Aceite da retomada por conteúdo (#140): índice em `PositionOffer`.
+    PositionResume(usize),
+    /// "Começar do início": fecha a oferta sem restaurar nada.
+    PositionDismiss,
     /// Configurações → Recuperação: esquecer diários sem dono (com confirmação).
     ForgetRecoveryAsk(bool),
     ForgetRecoveryConfirm,
@@ -4057,6 +4073,22 @@ impl Session {
             Message::RecoveryLater => {
                 if let Session::Ready(tabs) = self {
                     tabs.active_mut().decide_later_recovery();
+                }
+                Task::none()
+            }
+            Message::PositionResume(index) => {
+                let follow = if let Session::Ready(tabs) = self {
+                    let ready = tabs.active_mut();
+                    ready.resume_position(index);
+                    nav_follow(ready)
+                } else {
+                    Task::none()
+                };
+                Task::batch([self.schedule_work(), follow])
+            }
+            Message::PositionDismiss => {
+                if let Session::Ready(tabs) = self {
+                    tabs.active_mut().position_offer = None;
                 }
                 Task::none()
             }
@@ -5051,6 +5083,10 @@ impl Session {
                 if let Session::Ready(ready) = self {
                     if ready.close_ask.is_some() {
                         ready.close_ask = None;
+                        return Task::none();
+                    }
+                    // Retomada por conteúdo (#140): Esc é "Começar do início".
+                    if ready.position_offer.take().is_some() {
                         return Task::none();
                     }
                     // Início por cima das abas: Esc volta ao documento ativo.
@@ -9357,7 +9393,9 @@ impl Ready {
     }
 
     /// Persiste página, zoom e modo atuais; silencioso se ilegível/erro.
-    fn save_position(&self) {
+    /// `origin` aposenta a entrada de outra cópia quando o aceite da retomada
+    /// por conteúdo confirma que ela saiu do lugar (#140).
+    fn save_position_at(&self, origin: Option<&Path>) {
         let path = self.source.path();
         let Some((size, mtime)) = file_identity(path) else {
             return;
@@ -9368,17 +9406,40 @@ impl Ready {
             mode: self.view_mode,
             size,
             mtime,
+            hash: Some(self.content.hash),
         };
-        let entries = record_position(read_positions(), path.to_path_buf(), pos);
+        let entries = match origin {
+            Some(origin) => migrate_position(read_positions(), origin, path.to_path_buf(), pos),
+            None => record_position(read_positions(), path.to_path_buf(), pos),
+        };
         let _ = save_positions(&entries);
     }
 
-    /// Restaura página+zoom+modo do arquivo (identidade precisa); zera o histórico.
+    fn save_position(&self) {
+        self.save_position_at(None);
+    }
+
+    /// Restaura página+zoom+modo do arquivo. A instância vence: se a entrada
+    /// deste caminho confere, aplica em silêncio. Senão, cópias com o mesmo
+    /// conteúdo viram oferta (#140) — nunca escolha automática.
     fn restore_position(&mut self) {
         let path = self.source.path().to_path_buf();
-        let Some(pos) = find_position(&read_positions(), &path) else {
+        let entries = read_positions();
+        if let Some(pos) = find_position(&entries, &path, self.content) {
+            self.apply_stored_position(pos);
             return;
-        };
+        }
+        // Cartão de recuperação ocupa a abertura: os dois não disputam a tela.
+        if self.recovery != RecoveryState::Nenhum {
+            return;
+        }
+        let candidates = content_candidates(&entries, &path, self.content);
+        if !candidates.is_empty() {
+            self.position_offer = Some(PositionOffer { candidates });
+        }
+    }
+
+    fn apply_stored_position(&mut self, pos: DocPosition) {
         self.zoom = pos.zoom;
         self.view_mode = pos.mode;
         let idx = pos.page.min(self.pages.total.saturating_sub(1));
@@ -9388,6 +9449,31 @@ impl Ready {
             self.doc_scroll_y = self.page_offset(self.visible);
         }
         self.history.reset(self.visible);
+    }
+
+    /// Aceite da oferta: aplica a posição da candidata `index` e grava a
+    /// posição no caminho aberto, aposentando a origem se ela sumiu.
+    fn resume_position(&mut self, index: usize) {
+        let Some(offer) = self.position_offer.take() else {
+            return;
+        };
+        let Some((origin, pos)) = offer.candidates.get(index).cloned() else {
+            return;
+        };
+        self.zoom = pos.zoom;
+        self.view_mode = pos.mode;
+        let idx = pos.page.min(self.pages.total.saturating_sub(1));
+        self.visible = PageNo::from_index(idx);
+        // Sem passar por `go_to`: retomar pode cair na página já visível, e
+        // mesmo assim o bitmap e a rolagem têm de sair agora, não no próximo
+        // gesto. A geração nova é o que o pedido de render enxerga.
+        self.bump_render_gen();
+        self.sync_page_input();
+        if self.view_mode == ViewMode::Continuous {
+            self.doc_scroll_y = self.page_offset(self.visible);
+        }
+        self.history.reset(self.visible);
+        self.save_position_at(Some(origin.as_path()));
     }
 
     /// Troca o documento pelo recém-lido do disco, mantendo a posição de
@@ -9932,7 +10018,7 @@ impl Document {
             })
         };
         let content = ContentId {
-            hash: recovery::content_hash(&bytes),
+            hash: content_hash(&bytes),
             len: bytes.len() as u64,
             pages: engine.page_count(),
         };
@@ -10024,6 +10110,7 @@ impl Document {
             checkpoint_inflight: false,
             adopt: None,
             recovery: RecoveryState::Nenhum,
+            position_offer: None,
             discard_ask: false,
             journal_failed: false,
             viewport: Viewport {
@@ -15493,6 +15580,7 @@ mod tests {
                     mode: ViewMode::Continuous,
                     size,
                     mtime,
+                    hash: None,
                 },
             );
             crate::positions::save_positions(&entries).unwrap();
@@ -15533,6 +15621,7 @@ mod tests {
                     mode: ViewMode::Single,
                     size,
                     mtime,
+                    hash: None,
                 },
             );
             crate::positions::save_positions(&entries).unwrap();
@@ -15579,6 +15668,251 @@ mod tests {
             assert_eq!(ready.view_mode, ViewMode::Single);
         });
         let _ = std::fs::remove_file(&file);
+    }
+
+    /// Raiz isolada de um caso de posição movida: posições, recentes e diários
+    /// próprios, porque toda cópia da fixture tem o mesmo conteúdo e um diário
+    /// de outro teste suprimiria a oferta.
+    fn moved_case<R>(name: &str, f: impl FnOnce(&Path) -> R) -> R {
+        let root =
+            std::env::temp_dir().join(format!("tsuro-session-moved-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let result = crate::browse::with_recents_path(root.join("recents.txt"), || {
+            crate::positions::with_positions_path(root.join("positions.txt"), || {
+                recovery::with_recovery_dir(root.join("recovery"), || f(&root))
+            })
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        result
+    }
+
+    fn copy_pdf(root: &Path, name: &str) -> PathBuf {
+        copy_fixture(root, name, "sumario-folio.pdf")
+    }
+
+    fn copy_fixture(root: &Path, name: &str, fixture: &str) -> PathBuf {
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../public/samples")
+            .join(fixture);
+        let path = root.join(name);
+        std::fs::copy(&src, &path).unwrap();
+        path
+    }
+
+    /// PDF movido: a posição não vem sozinha, mas é oferecida com a origem, e
+    /// o aceite grava a instância nova e aposenta a que sumiu.
+    #[test]
+    fn moved_copy_offers_its_origin_and_migrates_on_accept() {
+        moved_case("migrate", |root| {
+            let origin = copy_pdf(root, "origem.pdf");
+            let mut first = open_like_window(&origin);
+            let page = 3.min(first.page_count().saturating_sub(1));
+            first.visible = PageNo::from_index(page);
+            first.save_position();
+
+            let moved = root.join("movido.pdf");
+            std::fs::rename(&origin, &moved).unwrap();
+
+            let mut reopened = open_like_window(&moved);
+            reopened.restore_position();
+            assert_eq!(reopened.visible.index(), 0, "nada aplicado sem aceite");
+            let offer = reopened
+                .position_offer
+                .as_ref()
+                .expect("conteúdo igual oferece retomada");
+            assert_eq!(offer.candidates.len(), 1);
+            assert_eq!(offer.candidates[0].0, origin);
+            assert_eq!(offer.candidates[0].1.page, page);
+
+            let gen_before = reopened.render_gen;
+            reopened.resume_position(0);
+            assert_eq!(reopened.visible.index(), page, "aceite aplica a página");
+            assert_ne!(
+                reopened.render_gen, gen_before,
+                "aceite reabre a geração: o render da página sai sem outro gesto"
+            );
+            assert!(reopened.position_offer.is_none());
+            let entries = crate::positions::read_positions();
+            assert!(
+                entries.iter().any(|(p, _)| p == &moved),
+                "posição gravada no caminho novo"
+            );
+            assert!(
+                entries.iter().all(|(p, _)| p != &origin),
+                "origem ausente sai da lista"
+            );
+        });
+    }
+
+    /// Duas cópias idênticas vivas mantêm posições independentes; uma terceira
+    /// recebe a lista de candidatas e nada é escolhido sozinho.
+    #[test]
+    fn identical_copies_stay_independent_and_a_third_one_lists_candidates() {
+        moved_case("copies", |root| {
+            let a = copy_pdf(root, "a.pdf");
+            let b = copy_pdf(root, "b.pdf");
+            let mut first = open_like_window(&a);
+            first.visible = PageNo::from_index(2);
+            first.save_position();
+            let mut second = open_like_window(&b);
+            second.visible = PageNo::from_index(5);
+            second.save_position();
+
+            let mut reopened_a = open_like_window(&a);
+            reopened_a.restore_position();
+            assert_eq!(reopened_a.visible.index(), 2, "instância vence o conteúdo");
+            assert!(reopened_a.position_offer.is_none());
+            let mut reopened_b = open_like_window(&b);
+            reopened_b.restore_position();
+            assert_eq!(reopened_b.visible.index(), 5);
+            assert!(reopened_b.position_offer.is_none());
+
+            let c = copy_pdf(root, "c.pdf");
+            let mut third = open_like_window(&c);
+            third.restore_position();
+            assert_eq!(third.visible.index(), 0, "nenhuma escolha silenciosa");
+            let offer = third
+                .position_offer
+                .as_ref()
+                .expect("duas cópias: lista de candidatas");
+            let pages: Vec<u32> = offer.candidates.iter().map(|(_, pos)| pos.page).collect();
+            assert_eq!(pages, vec![5, 2], "mais recente primeiro, sem pré-seleção");
+
+            third.resume_position(1);
+            assert_eq!(third.visible.index(), 2);
+            let entries = crate::positions::read_positions();
+            assert_eq!(entries.len(), 3, "a terceira entra, as duas cópias ficam");
+            assert!(entries.iter().any(|(p, _)| p == &a));
+            assert!(entries.iter().any(|(p, _)| p == &b));
+        });
+    }
+
+    /// Arquivo substituído no mesmo caminho não restaura âncora de outro
+    /// documento, nem ganha oferta: o conteúdo não é o mesmo.
+    #[test]
+    fn replaced_document_restores_no_anchor_and_offers_nothing() {
+        moved_case("replaced", |root| {
+            let doc = copy_pdf(root, "doc.pdf");
+            let mut first = open_like_window(&doc);
+            first.visible = PageNo::from_index(4);
+            first.save_position();
+
+            std::fs::copy(copy_fixture(root, "outro.pdf", "guia-folio.pdf"), &doc).unwrap();
+
+            let mut again = open_like_window(&doc);
+            again.restore_position();
+            assert_eq!(again.visible.index(), 0);
+            assert!(
+                again.position_offer.is_none(),
+                "documento diferente não herda posição"
+            );
+        });
+    }
+
+    /// Cartão de recuperação na abertura adia a oferta de posição: os dois não
+    /// disputam a tela.
+    #[test]
+    fn recovery_card_defers_the_position_offer() {
+        moved_case("defer", |root| {
+            let origin = copy_pdf(root, "origem.pdf");
+            let mut first = open_like_window(&origin);
+            first.visible = PageNo::from_index(2);
+            first.save_position();
+            let moved = root.join("movido.pdf");
+            std::fs::rename(&origin, &moved).unwrap();
+
+            let mut reopened = open_like_window(&moved);
+            reopened.recovery = RecoveryState::Disponivel(Vec::new());
+            reopened.restore_position();
+            assert!(
+                reopened.position_offer.is_none(),
+                "recuperação vem primeiro"
+            );
+        });
+    }
+
+    /// Descartar a oferta (botão ou Esc) deixa a abertura como veio.
+    #[test]
+    fn dismissing_the_offer_keeps_the_opening_as_it_was() {
+        moved_case("dismiss", |root| {
+            let origin = copy_pdf(root, "origem.pdf");
+            let mut first = open_like_window(&origin);
+            first.visible = PageNo::from_index(2);
+            first.save_position();
+            let moved = root.join("movido.pdf");
+            std::fs::rename(&origin, &moved).unwrap();
+
+            let mut reopened = open_like_window(&moved);
+            reopened.restore_position();
+            let mut session = Session::Ready(Tabs::single(reopened));
+            apply(&mut session, Message::PositionDismiss);
+            assert!(active_ready(&session).position_offer.is_none());
+            assert_eq!(active_ready(&session).visible.index(), 0);
+        });
+    }
+
+    /// Aceitar pelo handler reprograma o render e a rolagem da página
+    /// retomada: ela não espera o próximo gesto para sair do placeholder.
+    #[test]
+    fn accepting_the_offer_schedules_the_render_of_the_resumed_page() {
+        moved_case("accept", |root| {
+            let origin = copy_pdf(root, "origem.pdf");
+            let mut first = open_like_window(&origin);
+            first.visible = PageNo::from_index(2);
+            first.view_mode = ViewMode::Continuous;
+            first.save_position();
+            let moved = root.join("movido.pdf");
+            std::fs::rename(&origin, &moved).unwrap();
+
+            let mut reopened = open_like_window(&moved);
+            reopened.restore_position();
+            let offered = reopened.position_offer.as_ref().unwrap().candidates[0]
+                .1
+                .page;
+            let gen_before = reopened.render_gen;
+            let offset_before = reopened.doc_scroll_y;
+            let mut session = Session::Ready(Tabs::single(reopened));
+            apply(&mut session, Message::PositionResume(0));
+
+            let ready = active_ready(&session);
+            assert_eq!(ready.visible.index(), offered, "página da oferta aplicada");
+            assert_eq!(ready.view_mode, ViewMode::Continuous);
+            assert_ne!(
+                ready.render_gen, gen_before,
+                "geração nova: o render da página retomada é pedido agora"
+            );
+            assert_eq!(
+                ready.doc_scroll_y,
+                ready.page_offset(ready.visible),
+                "rolagem ancorada na página retomada"
+            );
+            assert_ne!(ready.doc_scroll_y, offset_before);
+        });
+    }
+
+    /// Esc no cartão equivale a "Começar do início".
+    #[test]
+    fn escape_dismisses_the_offer_without_touching_the_store() {
+        moved_case("esc", |root| {
+            let origin = copy_pdf(root, "origem.pdf");
+            let mut first = open_like_window(&origin);
+            first.visible = PageNo::from_index(2);
+            first.save_position();
+            let moved = root.join("movido.pdf");
+            std::fs::rename(&origin, &moved).unwrap();
+            let before = crate::positions::read_positions();
+
+            let mut reopened = open_like_window(&moved);
+            reopened.restore_position();
+            assert!(reopened.position_offer.is_some());
+            let mut session = Session::Ready(Tabs::single(reopened));
+            apply(&mut session, Message::ClosePrintDialog);
+            assert!(active_ready(&session).position_offer.is_none());
+            assert_eq!(active_ready(&session).visible.index(), 0);
+            let after = crate::positions::read_positions();
+            assert_eq!(after.len(), before.len(), "Esc não migra nem apaga");
+        });
     }
 
     /// Smoke de estado (fixture real): navegar até a última página, fechar e

@@ -7,14 +7,17 @@
 //! `~/.local/share`, por fim o temp dir. Leitura cega: qualquer erro → vazio.
 //!
 //! Formato (uma entrada por linha, mais recente primeiro, máx 50):
-//! `página\tzoom\ttamanho\tmtime\tmodo\tcaminho` com `\`/`\t`/`\n` escapados
-//! no caminho. `mtime` é nanossegundos desde o epoch; uma linha antiga com
-//! segundos Unix ainda casa com o arquivo intocado. Linha no formato antigo
-//! (sem o campo `modo`) é lida como `Single`; linha malformada é ignorada,
-//! nunca derruba a leitura.
+//! `página\tzoom\ttamanho\tmtime\tmodo\thash\tcaminho` com `\`/`\t`/`\n`
+//! escapados no caminho. `mtime` é nanossegundos desde o epoch; uma linha
+//! antiga com segundos Unix ainda casa com o arquivo intocado. `hash` é o
+//! FNV-1a 64 do conteúdo (`crate::content`) em 16 dígitos hex, ou `-` quando a
+//! linha é anterior a ele. O número de campos é a versão: 5 (sem `modo`), 6
+//! (sem `hash`) e 7 continuam legíveis; linha malformada é ignorada, nunca
+//! derruba a leitura.
 
 use std::path::{Path, PathBuf};
 
+use crate::content::ContentId;
 use crate::session::{ViewMode, Zoom, ZoomFactor};
 
 /// Entradas guardadas por arquivo (cap LRU).
@@ -30,6 +33,8 @@ pub struct DocPosition {
     /// Identidade do arquivo (invalida se o documento mudou).
     pub size: u64,
     pub mtime: u64,
+    /// FNV-1a 64 do conteúdo na gravação (#140); `None` em linha anterior à v3.
+    pub hash: Option<u64>,
 }
 
 #[cfg(test)]
@@ -188,24 +193,45 @@ fn decode_zoom(raw: &str) -> Zoom {
 }
 
 fn encode_entry(path: &Path, pos: &DocPosition) -> String {
+    let hash = match pos.hash {
+        Some(hash) => format!("{hash:016x}"),
+        None => "-".to_string(),
+    };
     format!(
-        "{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}",
         pos.page,
         encode_zoom(pos.zoom),
         pos.size,
         pos.mtime,
         encode_mode(pos.mode),
+        hash,
         escape_path(path),
     )
 }
 
+fn decode_hash(raw: &str) -> Option<u64> {
+    u64::from_str_radix(raw, 16).ok()
+}
+
 fn decode_entry(line: &str) -> Option<(PathBuf, DocPosition)> {
-    // 6 campos: página, zoom, tamanho, mtime, modo, caminho.
-    // 5 campos: formato anterior ao modo persistido (lido como `Single`).
+    // 7 campos: página, zoom, tamanho, mtime, modo, hash, caminho.
+    // 6 campos: anterior ao hash de conteúdo (`hash` = None).
+    // 5 campos: anterior ao modo persistido (lido como `Single`).
     let fields: Vec<&str> = line.split('\t').collect();
-    let (page, zoom, size, mtime, mode, path) = match fields[..] {
-        [page, zoom, size, mtime, mode, path] => (page, zoom, size, mtime, decode_mode(mode), path),
-        [page, zoom, size, mtime, path] => (page, zoom, size, mtime, ViewMode::Single, path),
+    let (page, zoom, size, mtime, mode, hash, path) = match fields[..] {
+        [page, zoom, size, mtime, mode, hash, path] => (
+            page,
+            zoom,
+            size,
+            mtime,
+            decode_mode(mode),
+            decode_hash(hash),
+            path,
+        ),
+        [page, zoom, size, mtime, mode, path] => {
+            (page, zoom, size, mtime, decode_mode(mode), None, path)
+        }
+        [page, zoom, size, mtime, path] => (page, zoom, size, mtime, ViewMode::Single, None, path),
         _ => return None,
     };
     let page = page.parse::<u32>().ok()?;
@@ -224,6 +250,7 @@ fn decode_entry(line: &str) -> Option<(PathBuf, DocPosition)> {
             mode,
             size,
             mtime,
+            hash,
         },
     ))
 }
@@ -263,14 +290,73 @@ pub fn record_position(
     entries
 }
 
-/// Posição válida para `path`: entrada existe e identidade confere.
-pub fn find_position(entries: &[(PathBuf, DocPosition)], path: &Path) -> Option<DocPosition> {
+/// A entrada ainda descreve este arquivo? Com `hash` gravado, o conteúdo é a
+/// identidade e o mtime deixa de importar (tocar o arquivo não muda a leitura).
+/// Sem `hash` (linha v1/v2), vale a regra antiga: tamanho + mtime.
+fn instance_matches(pos: &DocPosition, content: ContentId, size: u64, mtime: u64) -> bool {
+    match pos.hash {
+        Some(hash) => pos.size == size && hash == content.hash,
+        None => pos.size == size && mtime_matches(pos.mtime, mtime),
+    }
+}
+
+/// Posição da instância `path`: entrada existe e identidade confere.
+pub(crate) fn find_position(
+    entries: &[(PathBuf, DocPosition)],
+    path: &Path,
+    content: ContentId,
+) -> Option<DocPosition> {
     let (size, mtime) = file_identity(path)?;
     entries
         .iter()
         .find(|(p, _)| p == path)
         .map(|(_, pos)| *pos)
-        .filter(|pos| pos.size == size && mtime_matches(pos.mtime, mtime))
+        .filter(|pos| instance_matches(pos, content, size, mtime))
+}
+
+/// Posições de outras instâncias com o mesmo conteúdo, mais recente primeiro.
+/// O caminho aberto fica de fora: a instância dele já foi consultada.
+pub(crate) fn content_candidates(
+    entries: &[(PathBuf, DocPosition)],
+    path: &Path,
+    content: ContentId,
+) -> Vec<(PathBuf, DocPosition)> {
+    entries
+        .iter()
+        .filter(|(p, pos)| p != path && pos.hash == Some(content.hash) && pos.size == content.len)
+        .cloned()
+        .collect()
+}
+
+/// A origem saiu do lugar? Só é `true` quando a pasta-pai responde e o
+/// arquivo não existe. Volume desmontado ou permissão negada é dúvida: a
+/// entrada fica, porque apagá-la perderia a posição de um PDF que só está
+/// ausente agora.
+pub(crate) fn origin_is_gone(path: &Path) -> bool {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return false;
+    };
+    if std::fs::metadata(parent).is_err() {
+        return false;
+    }
+    matches!(std::fs::metadata(path), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Aceite da retomada: grava a posição em `path` e aposenta a entrada de
+/// `origin` só quando ela sumiu. Cópia que continua existindo mantém a
+/// posição dela — duas cópias idênticas seguem independentes.
+pub fn migrate_position(
+    entries: Vec<(PathBuf, DocPosition)>,
+    origin: &Path,
+    path: PathBuf,
+    pos: DocPosition,
+) -> Vec<(PathBuf, DocPosition)> {
+    let entries = if origin != path.as_path() && origin_is_gone(origin) {
+        entries.into_iter().filter(|(p, _)| p != origin).collect()
+    } else {
+        entries
+    };
+    record_position(entries, path, pos)
 }
 
 #[cfg(test)]
@@ -295,6 +381,15 @@ mod tests {
             mode: ViewMode::Single,
             size: 10,
             mtime: 20,
+            hash: None,
+        }
+    }
+
+    fn content(bytes: &[u8]) -> ContentId {
+        ContentId {
+            hash: crate::content::content_hash(bytes),
+            len: bytes.len() as u64,
+            pages: 1,
         }
     }
 
@@ -351,6 +446,7 @@ mod tests {
                     mode: ViewMode::Continuous,
                     size: 7,
                     mtime: 8,
+                    hash: None,
                 },
             );
             save_positions(&entries).unwrap();
@@ -381,6 +477,7 @@ mod tests {
                     mode: ViewMode::Continuous,
                     size: 3,
                     mtime: 4,
+                    hash: None,
                 },
             );
             save_positions(&entries).unwrap();
@@ -433,11 +530,15 @@ mod tests {
                 mode: ViewMode::Continuous,
                 size,
                 mtime,
+                hash: None,
             },
         )];
-        assert_eq!(find_position(&entries, &pdf).map(|p| p.page), Some(5));
+        assert_eq!(
+            find_position(&entries, &pdf, content(b"0123456789")).map(|p| p.page),
+            Some(5)
+        );
         std::fs::write(&pdf, b"0123456789abcdef").unwrap();
-        assert!(find_position(&entries, &pdf).is_none());
+        assert!(find_position(&entries, &pdf, content(b"0123456789abcdef")).is_none());
         let _ = std::fs::remove_file(&pdf);
     }
 
@@ -467,9 +568,13 @@ mod tests {
                 mode: ViewMode::Single,
                 size: first.0,
                 mtime: first.1,
+                hash: None,
             },
         )];
-        assert_eq!(find_position(&entries, &pdf).map(|p| p.page), Some(2));
+        assert_eq!(
+            find_position(&entries, &pdf, content(b"AAAA")).map(|p| p.page),
+            Some(2)
+        );
         std::fs::write(&pdf, b"BBBB").unwrap();
         pin_mtime(&pdf, secs, 161_899_200);
         let second = file_identity(&pdf).unwrap();
@@ -484,7 +589,7 @@ mod tests {
         assert_eq!(whole(first.1), whole(second.1), "mesmo segundo Unix");
         assert_ne!(first, second, "nanos distinguem a edição");
         assert!(
-            find_position(&entries, &pdf).is_none(),
+            find_position(&entries, &pdf, content(b"BBBB")).is_none(),
             "posição salva não vale para os bytes novos"
         );
         let _ = std::fs::remove_file(&pdf);
@@ -509,9 +614,13 @@ mod tests {
                 mode: ViewMode::Single,
                 size,
                 mtime: secs,
+                hash: None,
             },
         )];
-        assert_eq!(find_position(&entries, &pdf).map(|p| p.page), Some(4));
+        assert_eq!(
+            find_position(&entries, &pdf, content(b"AAAA")).map(|p| p.page),
+            Some(4)
+        );
         let _ = std::fs::remove_file(&pdf);
     }
 
@@ -529,5 +638,175 @@ mod tests {
             assert!(!tmp.exists());
         });
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// v3 grava o hash e lê de volta; a linha de 6 campos continua sem hash.
+    #[test]
+    fn content_hash_roundtrips_and_older_lines_read_without_it() {
+        let path = temp_positions("hash-roundtrip");
+        let _ = std::fs::remove_file(&path);
+        with_positions_path(path.clone(), || {
+            let hash = content(b"PDF").hash;
+            let entries = record_position(
+                Vec::new(),
+                PathBuf::from("/tmp/a.pdf"),
+                DocPosition {
+                    page: 9,
+                    zoom: Zoom::Page,
+                    mode: ViewMode::Continuous,
+                    size: 3,
+                    mtime: 4,
+                    hash: Some(hash),
+                },
+            );
+            save_positions(&entries).unwrap();
+            assert_eq!(read_positions()[0].1.hash, Some(hash), "ida e volta");
+
+            std::fs::write(&path, "2\tpage\t3\t4\t/tmp/velho.pdf\n").unwrap();
+            let back = read_positions();
+            assert_eq!(back.len(), 1);
+            assert_eq!(back[0].1.page, 2);
+            assert_eq!(back[0].1.hash, None, "linha v2 lê sem hash");
+        });
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Com hash gravado, o conteúdo manda: tocar o arquivo (mtime novo, bytes
+    /// iguais) não perde a posição, coisa que a regra de mtime fazia.
+    #[test]
+    fn hash_identity_survives_a_touch() {
+        let pdf = std::env::temp_dir().join(format!(
+            "tsuro-positions-unit-{}-touch.pdf",
+            std::process::id()
+        ));
+        std::fs::write(&pdf, b"AAAA").unwrap();
+        pin_mtime(&pdf, 1_790_305_504, 0);
+        let (size, _) = file_identity(&pdf).unwrap();
+        let entries = vec![(
+            pdf.clone(),
+            DocPosition {
+                page: 6,
+                zoom: Zoom::Page,
+                mode: ViewMode::Single,
+                size,
+                mtime: 1,
+                hash: Some(content(b"AAAA").hash),
+            },
+        )];
+        pin_mtime(&pdf, 1_790_305_900, 0);
+        assert_eq!(
+            find_position(&entries, &pdf, content(b"AAAA")).map(|p| p.page),
+            Some(6),
+            "mesmos bytes, mtime novo: mesma posição"
+        );
+        let _ = std::fs::remove_file(&pdf);
+    }
+
+    /// Mesmo tamanho e mesmo mtime, bytes diferentes: com hash não há âncora.
+    #[test]
+    fn hash_mismatch_rejects_a_same_size_edit() {
+        let pdf = std::env::temp_dir().join(format!(
+            "tsuro-positions-unit-{}-hash-edit.pdf",
+            std::process::id()
+        ));
+        std::fs::write(&pdf, b"AAAA").unwrap();
+        pin_mtime(&pdf, 1_790_305_504, 157_899_200);
+        let (size, mtime) = file_identity(&pdf).unwrap();
+        let entries = vec![(
+            pdf.clone(),
+            DocPosition {
+                page: 3,
+                zoom: Zoom::Width,
+                mode: ViewMode::Single,
+                size,
+                mtime,
+                hash: Some(content(b"AAAA").hash),
+            },
+        )];
+        std::fs::write(&pdf, b"BBBB").unwrap();
+        pin_mtime(&pdf, 1_790_305_504, 157_899_200);
+        assert!(find_position(&entries, &pdf, content(b"BBBB")).is_none());
+        let _ = std::fs::remove_file(&pdf);
+    }
+
+    /// Candidatos de conteúdo: o caminho aberto fica fora, e conteúdo ou
+    /// tamanho diferentes também.
+    #[test]
+    fn content_candidates_keep_other_instances_of_the_same_file() {
+        let same = content(b"PDF");
+        let other = content(b"OUTRO");
+        let entry = |path: &str, page: u32, content: ContentId| {
+            (
+                PathBuf::from(path),
+                DocPosition {
+                    page,
+                    zoom: Zoom::Width,
+                    mode: ViewMode::Single,
+                    size: content.len,
+                    mtime: 20,
+                    hash: Some(content.hash),
+                },
+            )
+        };
+        let entries = vec![
+            entry("/a.pdf", 2, same),
+            entry("/b.pdf", 7, same),
+            entry("/c.pdf", 9, other),
+        ];
+        let found = content_candidates(&entries, Path::new("/novo.pdf"), same);
+        let pages: Vec<u32> = found.iter().map(|(_, pos)| pos.page).collect();
+        assert_eq!(pages, vec![2, 7], "as duas cópias, na ordem do arquivo");
+        assert!(
+            content_candidates(&entries, Path::new("/a.pdf"), same)
+                .iter()
+                .all(|(path, _)| path != Path::new("/a.pdf")),
+            "a instância aberta não é candidata de si mesma"
+        );
+        assert!(content_candidates(&[], Path::new("/x.pdf"), same).is_empty());
+    }
+
+    /// Aceite com a origem movida: a entrada antiga sai, a nova entra.
+    #[test]
+    fn migration_retires_the_origin_only_when_it_is_gone() {
+        let dir = std::env::temp_dir().join(format!(
+            "tsuro-positions-unit-{}-migrate",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let origin = dir.join("moved.pdf");
+        let new = dir.join("here.pdf");
+        std::fs::write(&origin, b"PDF").unwrap();
+        let (size, mtime) = file_identity(&origin).unwrap();
+        let entry = DocPosition {
+            page: 4,
+            zoom: Zoom::Page,
+            mode: ViewMode::Single,
+            size,
+            mtime,
+            hash: Some(content(b"PDF").hash),
+        };
+        let entries = vec![(origin.clone(), entry)];
+
+        std::fs::remove_file(&origin).unwrap();
+        let moved = migrate_position(entries.clone(), &origin, new.clone(), entry);
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].0, new, "a origem sumiu: entrou o caminho novo");
+
+        // Cópia que continua existindo preserva a posição dela.
+        std::fs::write(&origin, b"PDF").unwrap();
+        let kept = migrate_position(entries, &origin, new.clone(), entry);
+        assert_eq!(kept.len(), 2, "duas cópias vivas, duas entradas");
+        assert!(kept.iter().any(|(path, _)| path == &origin));
+
+        // Pasta-pai ausente (volume desmontado): não dá para saber, fica.
+        let gone_dir = dir.join("sem-montagem");
+        let unreachable = gone_dir.join("a.pdf");
+        let entries = vec![(unreachable.clone(), entry)];
+        let kept = migrate_position(entries, &unreachable, new, entry);
+        assert_eq!(kept.len(), 2, "dúvida não apaga a entrada");
+        assert!(kept.iter().any(|(path, _)| path == &unreachable));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
