@@ -1315,29 +1315,6 @@ fn lift(color: Color, amount: f32) -> Color {
     }
 }
 
-/// Aba do documento presa na barra (issue #40, com um documento só): a mesma
-/// superfície da pílula ativa da faixa — `surface`, sem fio, texto `ink` —, mas
-/// com os cantos de baixo retos. Ela encosta na faixa de comandos logo abaixo,
-/// e é essa silhueta de aba que diz "o PDF atual já está aberto" sem texto e
-/// sem faixa de abas. A pílula solta do `tab_pill_style` continua sendo a das
-/// abas da faixa, que nascem soltas.
-pub fn bar_tab_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Style {
-    move |_| container::Style {
-        background: Some(Background::Color(tokens.surface)),
-        border: Border {
-            radius: iced::border::Radius {
-                top_left: radius(Radius::Tab),
-                top_right: radius(Radius::Tab),
-                bottom_right: 0.0,
-                bottom_left: 0.0,
-            },
-            ..Border::default()
-        },
-        text_color: Some(tokens.ink),
-        ..container::Style::default()
-    }
-}
-
 /// Dot da pílula do documento (marcas ainda não salvas): `accent`, redondo.
 /// O tamanho vem do `container` no uso.
 pub fn bar_dot_style(tokens: Tokens) -> impl Fn(&iced::Theme) -> container::Style {
