@@ -772,6 +772,56 @@ fn render_target_px(page_w: f32, page_h: f32, factor: f32) -> Result<RenderTarge
     })
 }
 
+/// Alvo do recorte. O bitmap é só o tile, então o teto de bitmap vale para o
+/// tile; da página virtual (o tamanho que o Pdfium desenha dentro dele) só se
+/// exige lado dentro do teto. A 8× CSS com DPR 2 a página virtual passa de
+/// 64 MP sem que nada disso seja alocado — barrá-la aqui daria página em branco
+/// no Retina.
+fn region_target_px(
+    page_w: f32,
+    page_h: f32,
+    factor: f32,
+    region: PixelRect,
+) -> Result<RenderTarget, EngineError> {
+    let page_w = finite_positive(page_w)?;
+    let page_h = finite_positive(page_h)?;
+    let factor = finite_positive(factor)?;
+
+    let full_w = page_w * factor;
+    let full_h = page_h * factor;
+    if !full_w.is_finite() || !full_h.is_finite() {
+        return Err(EngineError(RENDER_INVALID.into()));
+    }
+    if full_w.round() < 1.0 || full_h.round() < 1.0 {
+        return Err(EngineError(RENDER_INVALID.into()));
+    }
+    if full_w > MAX_RENDER_SIDE as f32 || full_h > MAX_RENDER_SIDE as f32 {
+        return Err(EngineError(RENDER_TOO_LARGE.into()));
+    }
+    // O que é alocado é o tile: aqui valem lado e total de pixels.
+    if region.width == 0 || region.height == 0 {
+        return Err(EngineError(RENDER_INVALID.into()));
+    }
+    let width = px_from_f32(region.width as f32)?;
+    let height = px_from_f32(region.height as f32)?;
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| EngineError(RENDER_TOO_LARGE.into()))?;
+    if pixels > MAX_RENDER_PIXELS {
+        return Err(EngineError(RENDER_TOO_LARGE.into()));
+    }
+    // pdfium-render divide o alvo pela página em f32: recusa antes o inf.
+    let _ = effective_scale(full_w.round() as u32, page_w)?;
+    let _ = effective_scale(full_h.round() as u32, page_h)?;
+
+    Ok(RenderTarget {
+        width: i32::try_from(full_w.round() as u32)
+            .map_err(|_| EngineError(RENDER_TOO_LARGE.into()))?,
+        height: i32::try_from(full_h.round() as u32)
+            .map_err(|_| EngineError(RENDER_TOO_LARGE.into()))?,
+    })
+}
+
 /// Renderiza a 1ª página na largura pedida e corta o topo: o cartão mostra o
 /// cabeçalho do documento, e guardar só o recorte economiza memória.
 fn thumbnail_from_file(
@@ -824,10 +874,11 @@ fn render_from_doc(
     } else {
         (pdf_page.width().value, pdf_page.height().value)
     };
-    let target = render_target_px(page_w, page_h, scale.factor())?;
     if let Some(region) = region {
+        let target = region_target_px(page_w, page_h, scale.factor(), region)?;
         return render_region_from_page(&pdf_page, scale, rotation, &target, region);
     }
+    let target = render_target_px(page_w, page_h, scale.factor())?;
     // Tamanho fixo: o pdfium-render não divide por MediaBox (evita inf em
     // página subnormal mesmo se o helper falhar em silêncio).
     let config = PdfRenderConfig::new()
@@ -846,7 +897,7 @@ fn render_from_doc(
             rgba,
         },
         scale,
-        origin: (0, 0),
+        region: None,
     })
 }
 
@@ -886,7 +937,7 @@ fn render_region_from_page(
             rgba,
         },
         scale,
-        origin: (region.left, region.top),
+        region: Some(region),
     })
 }
 
@@ -2378,6 +2429,92 @@ mod tests {
         let a4 = render_target_px(595.0, 842.0, 8.0).unwrap();
         assert_eq!(a4.width, 4_760);
         assert_eq!(a4.height, 6_736);
+    }
+
+    /// 8× CSS com DPR 2 = escala 16: a página virtual passa de 64 MP e não cabe
+    /// em `render_target_px`, mas o bitmap alocado é o tile — o recorte não pode
+    /// herdar o teto da página virtual, senão a página fica em branco no Retina.
+    #[test]
+    fn region_target_caps_the_tile_not_the_virtual_page() {
+        let tile = PixelRect {
+            left: 0,
+            top: 0,
+            width: 1_600,
+            height: 1_000,
+        };
+        let target = region_target_px(595.0, 842.0, 16.0, tile).expect("página virtual grande");
+        assert_eq!(target.width, 9_520);
+        assert_eq!(target.height, 13_472);
+        // Sem recorte a mesma escala continua recusada: 128 MP de bitmap.
+        assert!(render_target_px(595.0, 842.0, 16.0).is_err());
+        // O tile, esse sim, respeita lado e total de pixels.
+        assert!(region_target_px(
+            595.0,
+            842.0,
+            16.0,
+            PixelRect {
+                left: 0,
+                top: 0,
+                width: 4_000,
+                height: 20_000,
+            }
+        )
+        .is_err());
+        assert!(region_target_px(
+            595.0,
+            842.0,
+            16.0,
+            PixelRect {
+                left: 0,
+                top: 0,
+                width: 9_000,
+                height: 9_000,
+            }
+        )
+        .is_err());
+        // Zero pixel de tile não é pedido válido.
+        assert!(region_target_px(
+            595.0,
+            842.0,
+            1.0,
+            PixelRect {
+                left: 0,
+                top: 0,
+                width: 0,
+                height: 10,
+            }
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn region_render_at_retina_scale_draws_ink() {
+        let Some(engine) = sample_engine("guia-folio.pdf") else {
+            return;
+        };
+        let scale = Scale::from_factor(16.0);
+        let region = PixelRect {
+            left: 100,
+            top: 100,
+            width: 1_600,
+            height: 1_000,
+        };
+        let surface = engine
+            .render_region(PageNo::first(), scale, 0, region)
+            .expect("recorte a 16×");
+        assert_eq!(surface.bitmap.width, 1_600);
+        assert_eq!(surface.bitmap.height, 1_000);
+        assert_eq!(surface.region, Some(region));
+        assert!(
+            surface
+                .bitmap
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] < 250),
+            "tile veio em branco: o teto da página virtual barraria o recorte"
+        );
     }
 
     #[test]

@@ -5706,12 +5706,12 @@ fn page_bitmap<'a>(
     rotated: MediaBox,
 ) -> Element<'a, Message> {
     let image = image(surface.image.clone());
-    if surface.is_full_page() {
+    let Some(region) = surface.region else {
         return image
             .width(Length::Fixed(sw))
             .height(Length::Fixed(sh))
             .into();
-    }
+    };
     // Proporção tirada da escala do próprio bitmap: uma folha de outra escala
     // (fallback) estica igual, e o recorte segue colado nela.
     let px_per_pt = surface.scale.factor();
@@ -5721,16 +5721,16 @@ fn page_bitmap<'a>(
     let fy = sh / full_h;
     container(
         image
-            .width(Length::Fixed(surface.tile.0 as f32 * fx))
-            .height(Length::Fixed(surface.tile.1 as f32 * fy)),
+            .width(Length::Fixed(region.width as f32 * fx))
+            .height(Length::Fixed(region.height as f32 * fy)),
     )
     .width(Length::Fixed(sw))
     .height(Length::Fixed(sh))
     .padding(Padding {
-        top: (surface.origin.1 as f32 * fy).max(0.0),
+        top: (region.top as f32 * fy).max(0.0),
         right: 0.0,
         bottom: 0.0,
-        left: (surface.origin.0 as f32 * fx).max(0.0),
+        left: (region.left as f32 * fx).max(0.0),
     })
     .clip(true)
     .into()

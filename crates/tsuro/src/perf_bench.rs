@@ -452,18 +452,34 @@ fn bench_high_zoom(name: &str, engine: &PdfiumEngine) {
 /// escala, e o visível esperando atrás de um 8× de segundo plano na worker.
 fn bench_session_frame(name: &str, path: &Path, engine: &PdfiumEngine) {
     let (w, h) = (1600.0f32, 1000.0f32);
-    for factor in [4.0f32, 6.0, 8.0] {
-        let Some(full) = crate::session::bench::visible_frame(path, w, h, factor, false, 2) else {
-            continue;
-        };
-        let Some(tile) = crate::session::bench::visible_frame(path, w, h, factor, true, 3) else {
+    // DPR 1 e DPR 2: no Retina a 8× CSS já é escala 16, e a página virtual passa
+    // do teto de 64 MP — o caso que o recorte passou a atender.
+    for (factor, dpr) in [
+        (4.0f32, 1.0f32),
+        (6.0, 1.0),
+        (8.0, 1.0),
+        (4.0, 2.0),
+        (8.0, 2.0),
+    ] {
+        // No Retina a 8× CSS a página inteira estoura o teto de bitmap e não
+        // existe caminho "antes": a linha sai UNAVAILABLE, que é o ponto.
+        let full = crate::session::bench::visible_frame(path, w, h, factor, dpr, false, 2);
+        let Some(tile) = crate::session::bench::visible_frame(path, w, h, factor, dpr, true, 3)
+        else {
             continue;
         };
         let (rw, rh) = tile.region.map(|r| (r.width, r.height)).unwrap_or((0, 0));
+        let (full_ms, full_mib) = full.map_or_else(
+            || ("UNAVAILABLE".to_string(), "UNAVAILABLE".to_string()),
+            |full| {
+                (
+                    format!("{:.1}", full.mean_ms),
+                    format!("{:.1}", full.bytes as f64 / 1_048_576.0),
+                )
+            },
+        );
         println!(
-            "bench,{name},session_frame_{factor}x,full_ms={:.1},full_mib={:.1},tile_ms={:.1},tile_mib={:.1},region={rw}x{rh}",
-            full.mean_ms,
-            full.bytes as f64 / 1_048_576.0,
+            "bench,{name},session_frame_{factor}x_dpr{dpr},full_ms={full_ms},full_mib={full_mib},tile_ms={:.1},tile_mib={:.1},region={rw}x{rh}",
             tile.mean_ms,
             tile.bytes as f64 / 1_048_576.0
         );
@@ -472,7 +488,7 @@ fn bench_session_frame(name: &str, path: &Path, engine: &PdfiumEngine) {
     // segundo plano pesado (prévia a 8×) já na worker.
     let scale = Scale::from_factor(8.0);
     let page = PageNo::first();
-    let Some(region) = crate::session::bench::visible_frame(path, w, h, 8.0, true, 1)
+    let Some(region) = crate::session::bench::visible_frame(path, w, h, 8.0, 1.0, true, 1)
         .and_then(|frame| frame.region)
     else {
         return;
@@ -595,7 +611,7 @@ fn surface(width: u32, height: u32) -> PageSurface {
             rgba: vec![0; (width * height * 4) as usize],
         },
         scale: Scale::from_factor(1.0),
-        origin: (0, 0),
+        region: None,
     }
 }
 

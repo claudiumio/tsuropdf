@@ -259,9 +259,10 @@ pub struct PixelRect {
 pub struct PageSurface {
     pub bitmap: Bitmap,
     pub scale: Scale,
-    /// Onde o bitmap começa dentro da página cheia, em px na mesma escala.
-    /// `(0, 0)` é a página inteira, que é o caso de todo render sem recorte.
-    pub origin: (i32, i32),
+    /// Região da página que este bitmap cobre, em px na mesma escala: `None` é
+    /// a página inteira. Um recorte que começa em `(0, 0)` continua sendo
+    /// recorte — a origem sozinha não diz se o bitmap chega ao fim da página.
+    pub region: Option<PixelRect>,
 }
 
 /// Item de sumário (outline) do documento.
