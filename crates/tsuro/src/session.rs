@@ -10337,6 +10337,7 @@ mod tests {
                 rgba: vec![0; 16],
             },
             scale,
+            origin: (0, 0),
         }
     }
 

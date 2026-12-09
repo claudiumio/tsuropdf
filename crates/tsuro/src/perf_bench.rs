@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::engine::PdfiumEngine;
-use crate::page::{Bitmap, EngineError, PageEngine, PageNo, PageSurface, Scale};
+use crate::page::{Bitmap, EngineError, PageEngine, PageNo, PageSurface, PixelRect, Scale};
 
 fn fixtures() -> Vec<PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../public/samples");
@@ -407,6 +407,45 @@ fn bench_priority_latency(name: &str, engine: &PdfiumEngine) {
     }
 }
 
+/// Zoom alto: a página inteira contra um recorte do tamanho de uma tela
+/// (1600×1000) no meio da página. É o que o recorte por tile compra — o resto
+/// da página deixa de ser rasterizado e de ocupar memória.
+fn bench_high_zoom(name: &str, engine: &PdfiumEngine) {
+    let page = PageNo::first();
+    let region = PixelRect {
+        left: 400,
+        top: 900,
+        width: 1600,
+        height: 1000,
+    };
+    for factor in [4.0f32, 6.0, 8.0] {
+        let scale = Scale::from_factor(factor);
+        let mut full = Vec::new();
+        let mut full_mib = 0.0;
+        for _ in 0..2 {
+            let start = Instant::now();
+            if let Ok(surface) = engine.render(page, scale, 0) {
+                full.push(start.elapsed());
+                full_mib = surface.bitmap.rgba.len() as f64 / 1_048_576.0;
+            }
+        }
+        let mut tile = Vec::new();
+        let mut tile_mib = 0.0;
+        for _ in 0..3 {
+            let start = Instant::now();
+            if let Ok(surface) = engine.render_region(page, scale, 0, region) {
+                tile.push(start.elapsed());
+                tile_mib = surface.bitmap.rgba.len() as f64 / 1_048_576.0;
+            }
+        }
+        println!(
+            "bench,{name},high_zoom_{factor}x,full_ms={:.1},full_mib={full_mib:.1},tile_ms={:.1},tile_mib={tile_mib:.1}",
+            stats(&full).mean,
+            stats(&tile).mean
+        );
+    }
+}
+
 /// RSS com N abas abertas, cada uma segurando 3 páginas na escala de leitura —
 /// o estado que o app mantém para abas em segundo plano. `accounted` é o que os
 /// dois caches de superfície somam; o resto do RSS é parse do Pdfium e bytes
@@ -464,6 +503,9 @@ fn perf_bench() {
         bench_handle_conversion(&name, &engine);
         bench_priority_latency(&name, &engine);
         bench_open_side_costs(&name, &bytes);
+        if name == "guia-folio.pdf" {
+            bench_high_zoom(&name, &engine);
+        }
         drop(engine);
         bench_thumbnail(&name, &path);
         if name == "guia-folio.pdf" {
@@ -488,6 +530,7 @@ fn surface(width: u32, height: u32) -> PageSurface {
             rgba: vec![0; (width * height * 4) as usize],
         },
         scale: Scale::from_factor(1.0),
+        origin: (0, 0),
     }
 }
 

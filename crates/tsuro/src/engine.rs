@@ -7,7 +7,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::page::{
     Bitmap, EngineError, Glyph, MediaBox, Outline, OutlineItem, PageEngine, PageNo, PageSurface,
-    Quad, Scale, TextLayer,
+    PixelRect, Quad, Scale, TextLayer,
 };
 use crate::session::{AnnotKind, Annotation};
 
@@ -179,6 +179,8 @@ enum Request {
         /// Prévia de página fora da tela (vizinho, miniatura): sai da fila
         /// depois de tudo o que o usuário está esperando ver.
         background: bool,
+        /// Recorte em px na escala do render; `None` é a página inteira.
+        region: Option<PixelRect>,
         reply: mpsc::Sender<Result<PageSurface, EngineError>>,
     },
     /// Lê o outline (bookmarks) do documento. Read-only: não altera o
@@ -305,7 +307,7 @@ fn serve(shared: &Shared) {
                     Ok(document) => {
                         let doc_id = next_id;
                         next_id += 1;
-                        let count = u32::from(document.pages().len());
+                        let count = document.pages().len() as u32;
                         documents.insert(doc_id, LiveDoc { document, bytes });
                         let _ = reply.send(Ok((doc_id, count)));
                     }
@@ -357,10 +359,11 @@ fn serve(shared: &Shared) {
                 rotation,
                 // A classe já foi gasta ao entrar na fila.
                 background: _,
+                region,
                 reply,
             } => {
                 let _ = reply.send(with_doc(&documents, doc_id, |doc| {
-                    render_from_doc(doc, page, scale, rotation)
+                    render_from_doc(doc, page, scale, rotation, region)
                 }));
             }
             Request::Outline { doc_id, reply } => {
@@ -553,6 +556,7 @@ impl PageEngine for PdfiumEngine {
             scale,
             rotation,
             background: false,
+            region: None,
             reply,
         })
     }
@@ -569,6 +573,25 @@ impl PageEngine for PdfiumEngine {
             scale,
             rotation,
             background: true,
+            region: None,
+            reply,
+        })
+    }
+
+    fn render_region(
+        &self,
+        page: PageNo,
+        scale: Scale,
+        rotation: u8,
+        region: PixelRect,
+    ) -> Result<PageSurface, EngineError> {
+        self.call(|reply| Request::Render {
+            doc_id: self.doc_id,
+            page,
+            scale,
+            rotation,
+            background: false,
+            region: Some(region),
             reply,
         })
     }
@@ -595,7 +618,7 @@ fn page_data_from_doc(
 /// página (`pages().get`) custava ~140 ms em 400 páginas com a worker presa.
 /// Mesmo tamanho de `media_of` (inclui o `/Rotate` do arquivo).
 fn media_boxes_from_doc(document: &PdfDocument<'_>) -> Result<Vec<MediaBox>, EngineError> {
-    let total = u32::from(document.pages().len());
+    let total = document.pages().len() as u32;
     (0..total)
         .map(|index| media_box_from_doc(document, PageNo::from_index(index)))
         .collect()
@@ -788,6 +811,7 @@ fn render_from_doc(
     page: PageNo,
     scale: Scale,
     rotation: u8,
+    region: Option<PixelRect>,
 ) -> Result<PageSurface, EngineError> {
     let pdf_page = document
         .pages()
@@ -801,6 +825,9 @@ fn render_from_doc(
         (pdf_page.width().value, pdf_page.height().value)
     };
     let target = render_target_px(page_w, page_h, scale.factor())?;
+    if let Some(region) = region {
+        return render_region_from_page(&pdf_page, scale, rotation, &target, region);
+    }
     // Tamanho fixo: o pdfium-render não divide por MediaBox (evita inf em
     // página subnormal mesmo se o helper falhar em silêncio).
     let config = PdfRenderConfig::new()
@@ -819,11 +846,53 @@ fn render_from_doc(
             rgba,
         },
         scale,
+        origin: (0, 0),
     })
 }
 
-fn page_index(page: PageNo) -> Result<u16, EngineError> {
-    u16::try_from(page.index()).map_err(|_| EngineError("página fora do intervalo".into()))
+/// Recorte: o bitmap é só a região pedida; a página continua sendo desenhada
+/// no tamanho cheio, e o Pdfium corta o que cai fora do bitmap
+/// (`set_origin` negativo empurra a página para fora do canto).
+fn render_region_from_page(
+    pdf_page: &PdfPage<'_>,
+    scale: Scale,
+    rotation: u8,
+    target: &RenderTarget,
+    region: PixelRect,
+) -> Result<PageSurface, EngineError> {
+    if region.width == 0 || region.height == 0 {
+        return Err(EngineError(RENDER_INVALID.into()));
+    }
+    let config = PdfRenderConfig::new()
+        .set_fixed_size(target.width, target.height)
+        .set_origin(-region.left, -region.top)
+        .rotate(rotation_for(rotation), false);
+    let mut bitmap = PdfBitmap::empty(
+        region.width as i32,
+        region.height as i32,
+        PdfBitmapFormat::BGRA,
+    )
+    .map_err(|e| EngineError(e.to_string()))?;
+    pdf_page
+        .render_into_bitmap_with_config(&mut bitmap, &config)
+        .map_err(|e| EngineError(e.to_string()))?;
+    let width = bitmap.width() as u32;
+    let height = bitmap.height() as u32;
+    let rgba = bitmap.as_rgba_bytes();
+    Ok(PageSurface {
+        bitmap: Bitmap {
+            width,
+            height,
+            rgba,
+        },
+        scale,
+        origin: (region.left, region.top),
+    })
+}
+
+/// Índice de página no tipo que o Pdfium espera (`i32` desde a 0.9).
+fn page_index(page: PageNo) -> Result<i32, EngineError> {
+    i32::try_from(page.index()).map_err(|_| EngineError("página fora do intervalo".into()))
 }
 
 /// Aplica as marcações a `document` e devolve a cópia em bytes.
@@ -841,14 +910,14 @@ fn save_copy_from_doc(
     let page_count = document.pages().len();
     if annotations
         .iter()
-        .any(|a| a.page.index() >= u32::from(page_count))
+        .any(|a| a.page.index() >= page_count as u32)
     {
         return Err(EngineError(ANNOT_PAGE_OUT_OF_RANGE.into()));
     }
     let mut ap_failed_pages = Vec::new();
 
     for index in 0..page_count {
-        let page_no = PageNo::from_index(u32::from(index));
+        let page_no = PageNo::from_index(index as u32);
         let marks: Vec<&Annotation> = annotations.iter().filter(|a| a.page == page_no).collect();
         if marks.is_empty() {
             continue;
@@ -1287,6 +1356,7 @@ mod tests {
             scale: Scale::from_factor(1.0),
             rotation: 0,
             background,
+            region: None,
             reply: reply.clone(),
         };
         for _ in 0..3 {
