@@ -12105,26 +12105,32 @@ mod tests {
             bare + 2,
             "1024: fio + pílula Voltar"
         );
-        // O pior caso de rótulo, três dígitos, continua entrando nesse
-        // orçamento (a largura do texto não é medida aqui, só a decisão).
-        ready.back_hint = Some(BackHint {
-            origin: 999,
-            ticks: BACK_HINT_TICKS,
-            hovered: false,
-        });
-        assert_eq!(
-            crate::view::command_row_left(&ready, t).len(),
-            bare + 2,
-            "1024: pílula de três dígitos também entra"
-        );
+        // O pior caso de rótulo — três e quatro dígitos, nos dois idiomas —
+        // continua entrando nesse orçamento (a largura do texto não é medida
+        // aqui, só a decisão).
+        for origin in [999, 9999] {
+            ready.back_hint = Some(BackHint {
+                origin,
+                ticks: BACK_HINT_TICKS,
+                hovered: false,
+            });
+            assert_eq!(
+                crate::view::command_row_left(&ready, t).len(),
+                bare + 2,
+                "1024: pílula de {origin} também entra"
+            );
+        }
         // Abaixo do orçamento ela não entra, e o comando continua no atalho,
-        // no mouse e no ⋯.
-        ready.viewport.width = 999.0;
-        assert_eq!(
-            crate::view::command_row_left(&ready, t).len(),
-            bare,
-            "999: a pílula fica de fora, o resto da faixa não muda"
-        );
+        // no mouse e no ⋯. 1023 é o caso que o limiar antigo (1000) deixava
+        // passar com o rótulo de três dígitos estourando a faixa.
+        for width in [1023.0, 999.0] {
+            ready.viewport.width = width;
+            assert_eq!(
+                crate::view::command_row_left(&ready, t).len(),
+                bare,
+                "{width}: a pílula fica de fora, o resto da faixa não muda"
+            );
+        }
         ready.viewport.width = 1024.0;
         ready.back_hint = Some(BackHint {
             origin: 3,

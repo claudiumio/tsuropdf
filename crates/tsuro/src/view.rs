@@ -74,11 +74,13 @@ fn annot_row_visible(width: f32) -> bool {
 
 /// Abaixo desta largura a pílula transitória Voltar não entra na faixa. O
 /// orçamento é o bloco esquerdo com anotar (~872 px, a dobra de 880) mais a
-/// pílula: rótulo curto "Voltar p. 12" / "Back to p. 12" (Inter Medium 13 px,
-/// ~70-75 px) + ícone 14 + vão 4 + padding 20, e o pior caso de três dígitos
-/// ("Voltar p. 999") cabe na folga até 1024, que é onde a janela abre
-/// (`1024×768`). O número sai das métricas do rótulo, não de uma captura.
-const BACK_HINT_MIN_WIDTH: f32 = 1000.0;
+/// pílula no pior caso: o rótulo mais largo entre os dois idiomas
+/// (`Back to p. 999` / `Voltar p. 9999`, Inter Medium 13 px, ~95-100 px) +
+/// ícone 14 + vão 4 + padding 20 ≈ 136 px, o que pede ~1008 px. O limiar é a
+/// largura em que a janela abre (`1024×768`), com folga de 16 px; entre 1000 e
+/// 1023 a pílula ficaria 8 px larga demais, então ela espera. Números de
+/// métrica do rótulo, não de uma captura.
+const BACK_HINT_MIN_WIDTH: f32 = 1024.0;
 
 fn back_hint_visible(width: f32) -> bool {
     width >= BACK_HINT_MIN_WIDTH
