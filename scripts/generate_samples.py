@@ -39,7 +39,7 @@ from reportlab.platypus import (
 
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLES = ROOT / "public" / "samples"
-FIXTURES = ROOT / "src-tauri" / "tests" / "fixtures"
+FIXTURES = ROOT / "crates" / "tsuro-sign" / "tests" / "fixtures"
 KEYS = Path("/tmp/folio-sample-keys")
 
 INK = HexColor("#1C1915")
