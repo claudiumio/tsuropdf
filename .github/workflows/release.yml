@@ -88,7 +88,7 @@ jobs:
       - name: Pdfium
         shell: bash
         env:
-          PDFIUM_RELEASE: chromium/8044
+          PDFIUM_RELEASE: chromium/8179
         run: |
           curl -fsSL --max-time 180 -o pdfium.tgz \
             "https://github.com/bblanchon/pdfium-binaries/releases/download/${PDFIUM_RELEASE}/pdfium-mac-arm64.tgz"
@@ -139,7 +139,7 @@ jobs:
       - name: Pdfium
         shell: bash
         env:
-          PDFIUM_RELEASE: chromium/8044
+          PDFIUM_RELEASE: chromium/8179
         run: |
           curl -fsSL --max-time 180 -o pdfium.tgz \
             "https://github.com/bblanchon/pdfium-binaries/releases/download/${PDFIUM_RELEASE}/pdfium-win-x64.tgz"

@@ -10,7 +10,7 @@ Set-Location $Root
 $Cargo = Get-Content "$Root\crates\tsuro\Cargo.toml" -Raw
 if ($Cargo -notmatch 'version\s*=\s*"([^"]+)"') { throw "versão não encontrada em Cargo.toml" }
 $Version = $Matches[1]
-$PdfiumRelease = "chromium/8044"
+$PdfiumRelease = "chromium/8179"
 $Asset = "pdfium-win-x64.tgz"
 $WinDir = Join-Path $Root "dist\windows"
 $Out = Join-Path $Root "dist\TsuruPDF-$Version-x86_64-pc-windows-msvc-setup.exe"
