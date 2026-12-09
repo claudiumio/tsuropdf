@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/tsuro-sign", "crates/tsuro", "src-tauri"]
+members = ["crates/tsuro-sign", "crates/tsuro"]
 resolver = "2"
 
 [workspace.package]

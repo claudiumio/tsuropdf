@@ -64,7 +64,6 @@ PRs de bug entram primeiro na fila, depois UI/UX, depois melhorias, depois featu
 
 ## Não
 
-- Mexer no legado (`src/`, `src-tauri/`) — só consulta.
 - Editar fixtures em `public/samples/` à mão — regenere com `scripts/generate_samples.py`.
 - Adicionar dependências sem perguntar na issue/PR antes.
 - Commitar segredos ou chaves. Nunca `git push --force`.

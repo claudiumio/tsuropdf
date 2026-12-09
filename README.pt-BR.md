@@ -119,7 +119,7 @@ cd tsuro-pdf
 powershell -File scripts/bundle-windows.ps1   # instalador NSIS no Windows
 ```
 
-Desenvolver o visor pede [Rust](https://rustup.rs/) estável (`rustup default stable`) mais a biblioteca [Pdfium](https://github.com/bblanchon/pdfium-binaries) no diretório do projeto ou no sistema — o `bundle-macos.sh` resolve isso no Mac. Node.js só entra para o visor legado (Tauri + PDF.js), que não é o produto.
+Desenvolver o visor pede [Rust](https://rustup.rs/) estável (`rustup default stable`) mais a biblioteca [Pdfium](https://github.com/bblanchon/pdfium-binaries) no diretório do projeto ou no sistema — o `bundle-macos.sh` resolve isso no Mac. [Bun](https://bun.sh/) roda o instalador e os testes da bancada visual.
 
 Rodar a partir do código:
 
@@ -163,17 +163,9 @@ crates/tsuro-sign              motor de assinaturas (PDF + CMS)
 public/samples                 PDFs de exemplo
 public/tsuru-app-icon-1024.png ícone do app, grou dobrado
 docs/hero.png                  hero do README
-src-tauri, src                 visor legado (Tauri + React + PDF.js)
 ```
 
-O legado continua no repositório para consulta. Não é o que se empacota como TsuruPDF.
-
-```bash
-npm install
-npm run test:sign
-npm run dev          # visor legado no navegador (http://127.0.0.1:43177)
-npm run tauri dev
-```
+O visor legado (Tauri + React + PDF.js) saiu do repositório; nunca foi o que se empacotava como TsuruPDF.
 
 ## Contribuir
 

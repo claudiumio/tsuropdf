@@ -10,7 +10,7 @@ Antes de propor ou implementar uma mudança, pergunte: isso deixa ler, anotar, m
 
 ## Blast radius first
 
-- `src/`, `src-tauri/` are legacy (Tauri/React). NEVER extend. Bugfix only with explicit permission.
+- The legacy Tauri/React tree (`src/`, `src-tauri/`) was removed. New viewer code goes in `crates/tsuro/...`; NEVER reintroduce a web frontend.
 - NEVER hand-roll crypto. Signatures live in `crates/tsuro-sign` (CMS engine over `rsa`/`x509-parser`); use it, don't reimplement.
 - Fixtures in `public/samples/` (`guia-folio.pdf`, `sumario-folio.pdf`, `contrato-assinado.pdf`) are read-only test inputs. NEVER overwrite — regenerate via `scripts/generate_samples.py`.
 
@@ -52,7 +52,7 @@ Rust edition 2021, stable toolchain (`rust-toolchain.toml`). Viewer: `iced 0.13`
 - `.github/workflows/review.yml` — rustfmt --check and clippy on pull_request
 - `.github/workflows/issues.yml` — triage labels on issues
 - `.github/workflows/release.yml` — DMG + NSIS no tag `v*`
-- New viewer code → `crates/tsuro/...`; new signature code → `crates/tsuro-sign/...`. NEVER in the legacy tree.
+- New viewer code → `crates/tsuro/...`; new signature code → `crates/tsuro-sign/...`. NEVER outside those two crates.
 
 ## Style (example beats prose)
 
@@ -78,7 +78,7 @@ Rust edition 2021, stable toolchain (`rust-toolchain.toml`). Viewer: `iced 0.13`
 - ✅ Commits: [Conventional Commits v1.0.0](https://www.conventionalcommits.org/en/v1.0.0/) — `type(scope): description (#issue) (#PR)`, EN or PT-BR; `!` + `BREAKING CHANGE:` footer for breaking changes.
 - ✅ Co-authors: only the line the platform adds — `<Agent> <noreply@agentes.chat>`, `<Coding CLI> <noreply@anthropic.com>`, `capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>`. Never type one by hand: an address you make up credits a real account. `scripts/check-coauthors.sh` runs on every PR and fails on any other email, and main cannot be rewritten to fix it afterwards.
 - ✅ PRs and issues: Conventional Commits title (`type(scope): description`) and a bilingual body, `## English` then `## Português`, same content in both.
-- ⚠️ Ask first: new dependencies, changes under `crates/tsuro-sign/`, touching the legacy tree.
+- ⚠️ Ask first: new dependencies, changes under `crates/tsuro-sign/`.
 - 🚫 Never: commit secrets/keys, modify fixtures by hand, `git push --force`.
 
 ## Verify, don't assume
