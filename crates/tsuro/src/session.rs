@@ -13440,6 +13440,138 @@ mod tests {
         }
     }
 
+    /// Camada de texto mais larga para o modo contínuo (F-MARC-06, #133):
+    /// doze glifos `a..l`, todos com 10 de largura e vão de 10, para cada
+    /// arrasto cair num trecho diferente (arrasto que não muda o trecho é
+    /// clique e não marca).
+    fn wide_tool_layer() -> TextLayer {
+        let glyphs: Vec<Glyph> = (0..12)
+            .map(|i| {
+                let x0 = 10.0 + (i as f32) * 20.0;
+                Glyph::with_len(1, Quad::from_rect(x0, 0.0, x0 + 10.0, 10.0))
+            })
+            .collect();
+        TextLayer {
+            page: PageNo::first(),
+            plain: "abcdefghijkl".to_string(),
+            glyphs,
+        }
+    }
+
+    /// Arrasto de um glifo a outro da camada larga: `from`/`to` são índices
+    /// de glifo, os três `Message` que o usuário produz na folha.
+    fn drag_glyphs(session: &mut Session, from: usize, to: usize) {
+        let page = PageNo::first();
+        let x = |i: usize| 15.0 + (i as f32) * 20.0;
+        apply(
+            session,
+            Message::PointerDown {
+                page,
+                page_pt: [x(from), 5.0],
+                sheet: [0.0, 0.0],
+            },
+        );
+        apply(
+            session,
+            Message::PointerMove {
+                page,
+                page_pt: [x(to), 5.0],
+            },
+        );
+        apply(
+            session,
+            Message::PointerUp {
+                page,
+                page_pt: [x(to), 5.0],
+            },
+        );
+    }
+
+    /// Marcador contínuo (F-MARC-06, #133): com a ferramenta ligada cada
+    /// arrasto vira marcação e a ferramenta continua armada — três trechos
+    /// custam três arrastos e um Esc, não três religadas. Arrasto que nasce
+    /// fora do texto não marca (âncora `exact` falsa), que é o que segura a
+    /// marca acidental no vazio. Esc sai na hora e o arrasto seguinte volta a
+    /// só selecionar. Devolver a ferramenta a `Select` no release (o padrão
+    /// "one-shot" dos leitores) deixa os três arrastos seguintes sem marcar e
+    /// este teste vermelho.
+    #[test]
+    fn mark_tool_stays_armed_across_consecutive_drags() {
+        let mut ready = tool_ready();
+        ready.pages.text[0] = Some(wide_tool_layer());
+        ready.tool = Tool::Mark {
+            kind: AnnotKind::Highlight,
+        };
+        let mut session = Session::Ready(Tabs::single(ready));
+        drag_glyphs(&mut session, 0, 1);
+        drag_glyphs(&mut session, 2, 3);
+        drag_glyphs(&mut session, 4, 6);
+        match &session {
+            Session::Ready(tabs) => {
+                let ready = tabs.active();
+                assert_eq!(ready.annotations.len(), 3, "três arrastos, três marcas");
+                assert_eq!(
+                    ready.tool,
+                    Tool::Mark {
+                        kind: AnnotKind::Highlight
+                    },
+                    "a ferramenta continua armada entre as marcas"
+                );
+            }
+            _ => unreachable!(),
+        }
+        // Arrasto que começa fora dos glifos (abaixo deles) não marca.
+        let page = PageNo::first();
+        apply(
+            &mut session,
+            Message::PointerDown {
+                page,
+                page_pt: [15.0, 40.0],
+                sheet: [0.0, 0.0],
+            },
+        );
+        apply(
+            &mut session,
+            Message::PointerMove {
+                page,
+                page_pt: [55.0, 5.0],
+            },
+        );
+        apply(
+            &mut session,
+            Message::PointerUp {
+                page,
+                page_pt: [55.0, 5.0],
+            },
+        );
+        apply(&mut session, Message::ClosePrintDialog);
+        match &session {
+            Session::Ready(tabs) => {
+                let ready = tabs.active();
+                assert_eq!(
+                    ready.annotations.len(),
+                    3,
+                    "arrasto fora do texto não marca"
+                );
+                assert_eq!(ready.tool, Tool::Select, "Esc sai do Marcador");
+            }
+            _ => unreachable!(),
+        }
+        // Já em Selecionar, o mesmo arrasto não cria mais marcação.
+        drag_glyphs(&mut session, 0, 2);
+        match &session {
+            Session::Ready(tabs) => {
+                assert_eq!(
+                    tabs.active().annotations.len(),
+                    3,
+                    "fora do Marcador não marca"
+                );
+                assert!(tabs.active().selection.is_some(), "o gesto seleciona");
+            }
+            _ => unreachable!(),
+        }
+    }
+
     /// Ferramenta Selecionar (issue #274): o mesmo gesto não marca nada e
     /// produz a seleção viva — a mini-toolbar decide depois.
     #[test]
