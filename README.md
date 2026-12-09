@@ -119,7 +119,7 @@ cd tsuro-pdf
 powershell -File scripts/bundle-windows.ps1   # Windows NSIS installer
 ```
 
-Developing the viewer needs stable [Rust](https://rustup.rs/) (`rustup default stable`) plus the [Pdfium](https://github.com/bblanchon/pdfium-binaries) library in the project dir or on the system — `bundle-macos.sh` handles that on macOS. Node.js is only needed for the legacy viewer (Tauri + PDF.js), which is not the product.
+Developing the viewer needs stable [Rust](https://rustup.rs/) (`rustup default stable`) plus the [Pdfium](https://github.com/bblanchon/pdfium-binaries) library in the project dir or on the system — `bundle-macos.sh` handles that on macOS. [Bun](https://bun.sh/) runs the installer and visual-bench tests.
 
 Run from code:
 
@@ -163,17 +163,9 @@ crates/tsuro-sign              signature engine (PDF + CMS)
 public/samples                 sample PDFs
 public/tsuru-app-icon-1024.png folded-crane app icon
 docs/hero.png                  README hero
-src-tauri, src                 legacy viewer (Tauri + React + PDF.js)
 ```
 
-The legacy tree stays in the repository for reference. It is not what ships as TsuruPDF.
-
-```bash
-npm install
-npm run test:sign
-npm run dev          # legacy browser viewer (http://127.0.0.1:43177)
-npm run tauri dev
-```
+The legacy Tauri + React + PDF.js viewer was removed from the repository; it was never what shipped as TsuruPDF.
 
 ## Contributing
 

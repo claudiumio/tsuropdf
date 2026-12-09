@@ -64,7 +64,6 @@ Bug-fix PRs land first in the queue, then UI/UX, then improvements, then feature
 
 ## Don't
 
-- Touch the legacy tree (`src/`, `src-tauri/`) — reference only.
 - Hand-edit fixtures in `public/samples/` — regenerate via `scripts/generate_samples.py`.
 - Add dependencies without asking in the issue/PR first.
 - Commit secrets or keys. Never `git push --force`.

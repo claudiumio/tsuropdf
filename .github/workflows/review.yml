@@ -30,7 +30,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - name: rustfmt
-        # -p keeps rustfmt off src-tauri (legacy).
+        # -p scopes rustfmt to the two crates of the product.
         run: cargo fmt -p tsuro -p tsuro-sign -- --check
       - name: clippy
         run: cargo clippy -p tsuro -p tsuro-sign --all-targets
