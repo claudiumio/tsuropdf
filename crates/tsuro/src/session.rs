@@ -10042,16 +10042,29 @@ pub(crate) mod bench {
         pub mean_ms: f64,
     }
 
-    pub(crate) fn visible_frame(
-        path: &Path,
-        width: f32,
-        height: f32,
-        factor: f32,
-        dpr: f32,
-        scroll_y: f32,
-        tile: bool,
-        reps: usize,
-    ) -> Option<Frame> {
+    pub(crate) struct FrameSpec<'a> {
+        pub path: &'a Path,
+        pub width: f32,
+        pub height: f32,
+        pub factor: f32,
+        pub dpr: f32,
+        /// Onde a vista está rolada: no topo o recorte é o menor possível.
+        pub scroll_y: f32,
+        pub tile: bool,
+        pub reps: usize,
+    }
+
+    pub(crate) fn visible_frame(spec: FrameSpec<'_>) -> Option<Frame> {
+        let FrameSpec {
+            path,
+            width,
+            height,
+            factor,
+            dpr,
+            scroll_y,
+            tile,
+            reps,
+        } = spec;
         let bytes: Arc<[u8]> = std::fs::read(path).ok()?.into();
         let mut ready = Document::from_bytes(OpenSource::Path(path.to_path_buf()), bytes).ok()?;
         ready.viewport = crate::page::Viewport { width, height };

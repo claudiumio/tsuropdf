@@ -461,12 +461,22 @@ fn bench_session_frame(name: &str, path: &Path, engine: &PdfiumEngine) {
         (4.0, 2.0),
         (8.0, 2.0),
     ] {
+        let frame = |tile: bool, scroll_y: f32, reps: usize| {
+            crate::session::bench::visible_frame(crate::session::bench::FrameSpec {
+                path,
+                width: w,
+                height: h,
+                factor,
+                dpr,
+                scroll_y,
+                tile,
+                reps,
+            })
+        };
         // No Retina a 8× CSS a página inteira estoura o teto de bitmap e não
         // existe caminho "antes": a linha sai UNAVAILABLE, que é o ponto.
-        let full = crate::session::bench::visible_frame(path, w, h, factor, dpr, 0.0, false, 2);
-        let Some(tile) =
-            crate::session::bench::visible_frame(path, w, h, factor, dpr, 0.0, true, 3)
-        else {
+        let full = frame(false, 0.0, 2);
+        let Some(tile) = frame(true, 0.0, 3) else {
             continue;
         };
         let (rw, rh) = tile.region.map(|r| (r.width, r.height)).unwrap_or((0, 0));
@@ -491,8 +501,16 @@ fn bench_session_frame(name: &str, path: &Path, engine: &PdfiumEngine) {
     let page = PageNo::first();
     // Meio da página: o recorte do topo é o menor possível (as margens ficam
     // presas na borda); no meio ele tem a moldura inteira mais as duas folgas.
-    if let Some(mid) = crate::session::bench::visible_frame(path, w, h, 8.0, 2.0, 4_000.0, true, 3)
-    {
+    if let Some(mid) = crate::session::bench::visible_frame(crate::session::bench::FrameSpec {
+        path,
+        width: w,
+        height: h,
+        factor: 8.0,
+        dpr: 2.0,
+        scroll_y: 4_000.0,
+        tile: true,
+        reps: 3,
+    }) {
         let (rw, rh) = mid.region.map(|r| (r.width, r.height)).unwrap_or((0, 0));
         println!(
             "bench,{name},session_frame_8x_dpr2_mid,tile_ms={:.1},tile_mib={:.1},region={rw}x{rh}",
@@ -500,9 +518,17 @@ fn bench_session_frame(name: &str, path: &Path, engine: &PdfiumEngine) {
             mid.bytes as f64 / 1_048_576.0
         );
     }
-    let Some(region) = crate::session::bench::visible_frame(path, w, h, 8.0, 1.0, 0.0, true, 1)
-        .and_then(|frame| frame.region)
-    else {
+    let Some(region) = crate::session::bench::visible_frame(crate::session::bench::FrameSpec {
+        path,
+        width: w,
+        height: h,
+        factor: 8.0,
+        dpr: 1.0,
+        scroll_y: 0.0,
+        tile: true,
+        reps: 1,
+    })
+    .and_then(|frame| frame.region) else {
         return;
     };
     let mut behind = Vec::new();
