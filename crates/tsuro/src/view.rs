@@ -1618,7 +1618,7 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
         // esquerda, o mesmo inset do nome na faixa (1 + 8): antes o nome
         // nascia a 1 px do canto arredondado e parecia cortado. O × leva
         // [4, 6] para medir os 24 da caixa (26 − 2 de moldura): com [2, 5] o
-        // conteúdo tinha 20 e o texto ficava 4 px acima do centro.
+        // conteúdo media 20 e a linha ficava 2 px acima do centro da pílula.
         let doc_pill = container(doc_row)
             .padding(Padding {
                 top: 1.0,
