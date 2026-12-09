@@ -5,10 +5,17 @@
 //! módulo reconstrói linhas visuais por geometria (o `plain` do Pdfium junta a
 //! linha hifenizada e perde essa quebra), agrupa em blocos e só troca uma
 //! quebra por espaço quando a linha foi quebrada pelo layout e não terminou o
-//! parágrafo. Hífen: só sai quando a própria página prova a palavra inteira;
-//! caso contrário fica, e só a quebra sai — nunca inventa palavra.
+//! parágrafo. Hífen: só sai quando a própria página prova a palavra inteira e
+//! o prefixo não pode ser de composto lexical (curto demais ou prefixo
+//! conhecido) nem aparecer hifenizado noutro trecho; caso contrário fica, e só
+//! a quebra sai — nunca inventa palavra. Composto lexical partido na quebra
+//! sem prova segura mantém o hífen: é a limitação declarada deste módulo.
+//! A marca U+0002 do Pdfium vira `-` em toda run de saída, então o clipboard
+//! nunca recebe o caractere de controle.
 //!
 //! A cópia crua continua sendo o padrão; isto só roda no comando opt-in.
+
+use std::borrow::Cow;
 
 use crate::page::TextLayer;
 use crate::session::TextRange;
@@ -55,26 +62,27 @@ pub(crate) fn paragraph(layer: &TextLayer, range: TextRange) -> Option<Paragraph
             continue;
         }
         joined = true;
-        if hyphen_head(a.text).is_some() {
+        let tail = b.text.trim_start();
+        if hyphen_head(&a.text).is_some() {
             if page.drops_hyphen(a, b) {
-                while text.ends_with('-') || text.ends_with(HYPHEN_MARK) {
+                while text.ends_with('-') {
                     text.pop();
                 }
-            } else if text.ends_with(HYPHEN_MARK) {
-                text.pop();
-                text.push('-');
             }
-        } else {
+        } else if !text
+            .chars()
+            .next_back()
+            .is_some_and(|last| cjk(last) || tail.chars().next().is_some_and(cjk))
+        {
             text.push(' ');
         }
-        text.push_str(b.text.trim());
+        text.push_str(tail);
     }
     Some(Paragraph { text, joined })
 }
 
 struct Run<'a> {
-    text: &'a str,
-    x0: f32,
+    text: Cow<'a, str>,
     x1: f32,
     /// Extensão da linha visual inteira (a run pode ser só um pedaço dela
     /// quando a seleção começa ou termina no meio).
@@ -181,10 +189,10 @@ impl<'a> Page<'a> {
         if b.line_x1.min(a.line_x1) <= b.line_x0.max(a.line_x0) {
             return false;
         }
-        if starts_structural(b.text) {
+        if starts_structural(&b.text) {
             return false;
         }
-        if hyphen_head(a.text).is_some() {
+        if hyphen_head(&a.text).is_some() {
             // Hífen + maiúscula na linha seguinte é ambíguo (nome próprio,
             // sigla composta): mantém a quebra, como os leitores fazem.
             return b
@@ -202,14 +210,14 @@ impl<'a> Page<'a> {
     /// texto dela contém a palavra inteira. Sem prova o hífen fica e só a
     /// quebra sai — nunca inventa palavra.
     fn drops_hyphen(&self, a: &Run<'_>, b: &Run<'_>) -> bool {
-        let Some(head) = hyphen_head(a.text) else {
+        let Some(head) = hyphen_head(&a.text) else {
             return false;
         };
         let Some(tail) = b.text.split_whitespace().next() else {
             return false;
         };
         let tail = tail.trim_end_matches(|c: char| c.is_ascii_punctuation() && c != '-');
-        !tail.is_empty() && word_present(self.plain, &head, tail)
+        !tail.is_empty() && proven_hyphen(self.plain, &head, tail)
     }
 
     /// Borda direita do bloco a que a linha pertence: o percentil alto do
@@ -221,7 +229,7 @@ impl<'a> Page<'a> {
             .lines
             .iter()
             .filter(|line| {
-                (line.x0 - run.x0).abs() <= X0_TOLERANCE
+                (line.x0 - run.line_x0).abs() <= X0_TOLERANCE
                     && (line.baseline - run.baseline).abs() <= NEAR_LINES
                     && (line.height - run.line_height).abs() <= HEIGHT_TOLERANCE * run.line_height
             })
@@ -300,10 +308,14 @@ impl Pending {
         if text.trim().is_empty() {
             return;
         }
+        let text = if text.contains(HYPHEN_MARK) {
+            Cow::Owned(text.replace(HYPHEN_MARK, "-"))
+        } else {
+            Cow::Borrowed(text)
+        };
         self.end_word();
         out.push(Run {
             text,
-            x0: self.x0,
             x1: self.x1,
             line_x0: line.x0,
             line_x1: line.x1,
@@ -382,7 +394,7 @@ fn visual_lines(layer: &TextLayer, plain: &str) -> Vec<Line> {
 /// mas são minoria).
 fn finish_line(mut line: Line, bottoms: &mut Vec<f32>) -> Line {
     if let Some(baseline) = mode(bottoms) {
-        line.baseline = baseline.min(line.baseline.max(baseline));
+        line.baseline = baseline;
     }
     bottoms.clear();
     line
@@ -473,16 +485,25 @@ fn normalized(text: &str) -> String {
         .to_lowercase()
 }
 
-/// `head + tail` aparece inteiro no texto da página, com fronteira de palavra,
-/// sem depender de maiúsculas.
-fn word_present(page: &str, head: &str, tail: &str) -> bool {
-    let needle = normalized(&format!("{head}{tail}"));
+/// Quantas vezes `needle` (já normalizado) aparece na página, sem olhar
+/// fronteira: serve para separar a ocorrência da própria quebra do composto
+/// escrito com hífen em outro trecho.
+fn phrase_count(page: &str, needle: &str) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    let haystack = normalized(page);
+    haystack.match_indices(needle).count()
+}
+
+/// `needle` (já normalizado) aparece na página com fronteira de palavra.
+fn phrase_present(page: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return false;
     }
     let haystack = normalized(page);
     let mut from = 0usize;
-    while let Some(found) = haystack[from..].find(&needle) {
+    while let Some(found) = haystack[from..].find(needle) {
         let at = from + found;
         let end = at + needle.len();
         let before_ok = haystack[..at]
@@ -498,6 +519,38 @@ fn word_present(page: &str, head: &str, tail: &str) -> bool {
     false
 }
 
+/// Prefixos que formam composto com hífen no português: depois de um deles a
+/// quebra pode ser lexical, então a prova da palavra inteira não basta.
+const LEXICAL_HEADS: &[&str] = &[
+    "anti", "auto", "bem", "co", "contra", "entre", "extra", "guarda", "hiper", "infra", "inter",
+    "intra", "macro", "mega", "micro", "mini", "multi", "neo", "para", "pos", "pre", "pro",
+    "quasi", "semi", "sobre", "sub", "super", "ultra", "vice",
+];
+
+/// A palavra inteira aparece na página, com fronteira, e o hífen pode sair sem
+/// destruir um composto: prefixo longo o bastante para ser fragmento de
+/// hifenização, fora da lista de prefixos lexicais, e a forma hifenizada não
+/// aparece noutro trecho da página.
+fn proven_hyphen(page: &str, head: &str, tail: &str) -> bool {
+    let prefix = normalized(head);
+    if prefix.chars().count() < 3 || LEXICAL_HEADS.contains(&prefix.as_str()) {
+        return false;
+    }
+    if !phrase_present(page, &normalized(&format!("{head}{tail}"))) {
+        return false;
+    }
+    // A própria quebra já deixa uma ocorrência hifenizada no texto da página;
+    // duas ou mais quer dizer que a página escreve o composto com hífen
+    // noutro trecho, e aí o hífen é do composto, não da quebra.
+    phrase_count(page, &normalized(&format!("{head}-{tail}"))) <= 1
+}
+
+/// Caractere de escrita sem espaço entre palavras.
+fn cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x2E80..=0x9FFF | 0xA960..=0xA97F | 0xAC00..=0xD7FF | 0xF900..=0xFAFF | 0xFF00..=0xFF9F)
+}
+
 fn is_word(c: char) -> bool {
     c.is_alphanumeric()
 }
@@ -510,7 +563,13 @@ fn starts_structural(text: &str) -> bool {
         Some('•' | '▪' | '◦' | '‣' | '·') => true,
         Some(c) if c.is_ascii_digit() => {
             let digits = text.chars().take_while(|c| c.is_ascii_digit()).count();
-            matches!(text[digits..].chars().next(), Some('.' | ')' | 'º' | '°'))
+            let mut rest = text[digits..].chars();
+            match rest.next() {
+                // "3.5 milhoes" é continuação, não item: dígito depois do ponto.
+                Some('.') => !rest.next().is_some_and(|c| c.is_ascii_digit()),
+                Some(')' | 'º' | '°') => true,
+                _ => false,
+            }
         }
         Some(c) if c.is_ascii_lowercase() => {
             let mut it = text.chars();
@@ -788,5 +847,98 @@ mod tests {
         let end = page.plain.find("final").expect("marca") + "final".len();
         let got = paragraph(&page, TextRange { start, end }).expect("geometria");
         assert_eq!(got.text, "paragrafo com texto que enche a linha toda final");
+    }
+
+    #[test]
+    fn selection_started_mid_line_still_sees_the_line_border() {
+        // Seleção que começa no meio da linha curta do fim do parágrafo: a
+        // borda do bloco continua sendo a da linha, não a do primeiro glifo
+        // selecionado — senão o parágrafo seguinte é colado.
+        let page = layer(&[
+            (
+                72.0,
+                700.0,
+                "primeira linha longa ate a margem direita do bloco",
+            ),
+            (72.0, 686.0, "outra linha"),
+            (
+                72.0,
+                672.0,
+                "novo paragrafo que comeca aqui e segue ate a borda",
+            ),
+        ]);
+        let start = page.plain.find("outra").expect("marca") + "outra ".len();
+        let got = paragraph(
+            &page,
+            TextRange {
+                start,
+                end: page.plain.len(),
+            },
+        )
+        .expect("geometria");
+        assert!(!got.joined, "parágrafos distintos: {:?}", got.text);
+        assert_eq!(
+            got.text,
+            "linha\nnovo paragrafo que comeca aqui e segue ate a borda"
+        );
+    }
+
+    #[test]
+    fn kept_break_never_ships_the_pdfium_marker() {
+        // Hífen + maiúscula mantém a quebra, e a marca U+0002 do Pdfium não
+        // pode ir crua para o clipboard: ela vira "-".
+        let page = layer(&[
+            (72.0, 700.0, "o programa Brasil\u{2}"),
+            (72.0, 686.0, "Africa segue"),
+        ]);
+        let got = paragraph(&page, all(&page)).expect("geometria");
+        assert_eq!(got.text, "o programa Brasil-\nAfrica segue");
+    }
+
+    #[test]
+    fn short_prefix_is_never_proven() {
+        // "e-" + "mail": a forma sem hífen aparece na página, mas o composto
+        // não pode perder o hífen — prefixo curto demais para ser fragmento
+        // de hifenização.
+        assert!(!proven_hyphen("email institucional", "e", "mail"));
+        // Fragmento longo de palavra quebrada continua provável.
+        assert!(proven_hyphen(
+            "consideravelmente mais",
+            "considera",
+            "velmente"
+        ));
+        // Prefixo lexical conhecido não perde o hífen, mesmo provado.
+        assert!(!proven_hyphen(
+            "guarda-chuva e guardachuva",
+            "guarda",
+            "chuva"
+        ));
+        // A quebra sozinha conta como uma ocorrência hifenizada: prova vale.
+        assert!(proven_hyphen("abcdef aqui e abc-def", "abc", "def"));
+        // Duas ocorrências hifenizadas: a página escreve o composto com hífen.
+        assert!(!proven_hyphen("abcdef e abc-def e abc-def", "abc", "def"));
+    }
+
+    #[test]
+    fn decimal_continuation_is_not_a_numbered_item() {
+        let page = layer(&[
+            (72.0, 700.0, "o preco subiu para mais de tres mil e"),
+            (72.0, 686.0, "3.5 milhoes no trimestre"),
+        ]);
+        let got = paragraph(&page, all(&page)).expect("geometria");
+        assert_eq!(
+            got.text,
+            "o preco subiu para mais de tres mil e 3.5 milhoes no trimestre"
+        );
+    }
+
+    #[test]
+    fn cjk_lines_join_without_a_space() {
+        let page = layer(&[
+            (72.0, 700.0, "第一条文字内容写到行末为止"),
+            (72.0, 686.0, "第二条文字内容接着写"),
+        ]);
+        let got = paragraph(&page, all(&page)).expect("geometria");
+        assert_eq!(got.text, "第一条文字内容写到行末为止第二条文字内容接着写");
     }
 }

@@ -7207,6 +7207,7 @@ fn acts_on_active_document(message: &Message) -> bool {
             | Message::SearchNext
             | Message::SearchPrev
             | Message::CopySelection
+            | Message::CopyParagraph
             | Message::CopyAnnotations
             | Message::ExportAnnotations
             | Message::Annotate(_)
@@ -13193,6 +13194,7 @@ mod tests {
             (Key::Character("o".into()), cmd),
             (Key::Character("k".into()), cmd),
             (Key::Character("w".into()), cmd),
+            (Key::Character("c".into()), cmd | keyboard::Modifiers::SHIFT),
         ] {
             let message = keyboard_message(key, modifiers, event::Status::Ignored)
                 .expect("shortcut must map to a real document command");
@@ -13232,6 +13234,12 @@ mod tests {
         );
         apply(&mut session, Message::RotateView);
         assert_eq!(active_ready(&session).view_rotation, 1);
+    }
+
+    #[test]
+    fn copy_paragraph_is_a_document_command() {
+        assert!(acts_on_active_document(&Message::CopyParagraph));
+        assert!(acts_on_active_document(&Message::CopySelection));
     }
 
     #[test]
