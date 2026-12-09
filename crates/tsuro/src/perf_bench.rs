@@ -321,6 +321,117 @@ fn bench_handle_conversion(name: &str, engine: &PdfiumEngine) {
     line(name, "image_handle_from_rgba_2x", stats(&samples));
 }
 
+/// RSS do processo em MiB, com o pico (`VmHWM`). Só o Linux expõe isso sem
+/// dependência; nas outras plataformas a medida sai como `n/a`.
+fn rss_mib() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+            return "n/a".into();
+        };
+        let field = |name: &str| -> Option<f64> {
+            let line = status.lines().find(|line| line.starts_with(name))?;
+            let kb: f64 = line.split_whitespace().nth(1)?.parse().ok()?;
+            Some(kb / 1024.0)
+        };
+        match (field("VmRSS:"), field("VmHWM:")) {
+            (Some(rss), Some(peak)) => format!("{rss:.1}/{peak:.1}"),
+            _ => "n/a".into(),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        "n/a".into()
+    }
+}
+
+/// Latência do render que o usuário espera com a worker já ocupada.
+///
+/// O lote aqui é sintético: hoje a sessão pede um render por vez
+/// (`render_inflight`) e uma miniatura por vez, então a fila real tem
+/// profundidade ~1. O que a medida isola é a fila em si — o render visível
+/// atrás de trabalho de segundo plano —, e é por isso que a carga entra por
+/// `render_background`: é a classe que a prévia e a miniatura usam.
+fn bench_priority_latency(name: &str, engine: &PdfiumEngine) {
+    let visible = Scale::from_factor(2.0);
+    let page = PageNo::first();
+    let mut solo = Vec::new();
+    for _ in 0..3 {
+        let start = Instant::now();
+        let _ = engine.render(page, visible, 0);
+        solo.push(start.elapsed());
+    }
+    line(name, "render_visible_solo_2x", stats(&solo));
+
+    // Um trabalho grande de segundo plano (prévia a 8×) já na worker quando o
+    // usuário troca de página: o visível paga o trabalho inteiro.
+    let mut behind = Vec::new();
+    for _ in 0..3 {
+        let heavy = engine.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = heavy.render_background(page, Scale::from_factor(8.0), 0);
+        });
+        std::thread::sleep(Duration::from_millis(2));
+        let start = Instant::now();
+        let _ = engine.render(page, visible, 0);
+        behind.push(start.elapsed());
+        let _ = handle.join();
+    }
+    line(name, "render_visible_behind_8x", stats(&behind));
+
+    // Profundidade de fila: um lote de leituras de 1× (o que o contínuo pede ao
+    // abrir uma aba) enfileirado antes do render visível.
+    for depth in [16usize, 64] {
+        let mut behind = Vec::new();
+        for _ in 0..3 {
+            let mut backlog = Vec::new();
+            for _ in 0..depth {
+                let queued = engine.clone();
+                backlog.push(std::thread::spawn(move || {
+                    let _ = queued.render_background(page, Scale::from_factor(1.0), 0);
+                }));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            let start = Instant::now();
+            let _ = engine.render(page, visible, 0);
+            behind.push(start.elapsed());
+            for handle in backlog {
+                let _ = handle.join();
+            }
+        }
+        line(
+            name,
+            &format!("render_visible_behind_{depth}_queued"),
+            stats(&behind),
+        );
+    }
+}
+
+/// RSS com N abas abertas, cada uma segurando 3 páginas na escala de leitura —
+/// o estado que o app mantém para abas em segundo plano. `accounted` é o que os
+/// dois caches de superfície somam; o resto do RSS é parse do Pdfium e bytes
+/// dos documentos.
+fn bench_many_docs_rss(name: &str, path: &Path, docs: usize) {
+    std::thread::sleep(Duration::from_millis(200));
+    let baseline = rss_mib();
+    let Some(mut tabs) = crate::session::bench::tabs_with_pages(path, docs, 3, 1.5) else {
+        println!("bench,{name},many_docs_rss,UNAVAILABLE");
+        return;
+    };
+    let accounted = crate::session::bench::cache_bytes(&tabs);
+    println!(
+        "bench,{name},many_docs_rss,documents={docs},accounted_mib={:.1},baseline_mib={baseline},now_mib={}",
+        accounted as f64 / 1_048_576.0,
+        rss_mib()
+    );
+    let capped = crate::session::bench::enforce_surface_budget(&mut tabs);
+    println!(
+        "bench,{name},many_docs_rss_capped,documents={docs},accounted_mib={:.1},now_mib={}",
+        capped as f64 / 1_048_576.0,
+        rss_mib()
+    );
+}
+
 #[test]
 #[ignore = "bancada de desempenho; roda só com --ignored --nocapture"]
 fn perf_bench() {
@@ -351,9 +462,14 @@ fn perf_bench() {
         bench_render_sequence(&name, &engine);
         bench_multiply_highlights(&name, &engine);
         bench_handle_conversion(&name, &engine);
+        bench_priority_latency(&name, &engine);
         bench_open_side_costs(&name, &bytes);
         drop(engine);
         bench_thumbnail(&name, &path);
+        if name == "guia-folio.pdf" {
+            bench_many_docs_rss(&name, &path, 8);
+            bench_many_docs_rss(&name, &path, 64);
+        }
     }
 }
 

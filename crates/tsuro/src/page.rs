@@ -278,6 +278,17 @@ pub trait PageEngine: Send + Sync {
 
     fn render(&self, page: PageNo, scale: Scale, rotation: u8) -> Result<PageSurface, EngineError>;
 
+    /// Mesmo render, marcado como segundo plano: entra na fila atrás do que
+    /// está na tela. O padrão é o render comum, para motores que não têm fila.
+    fn render_background(
+        &self,
+        page: PageNo,
+        scale: Scale,
+        rotation: u8,
+    ) -> Result<PageSurface, EngineError> {
+        self.render(page, scale, rotation)
+    }
+
     fn text_layer(&self, page: PageNo) -> Result<TextLayer, EngineError>;
 }
 

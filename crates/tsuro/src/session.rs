@@ -69,6 +69,11 @@ pub(crate) const ANNOT_ROW: f32 = 62.0;
 /// The mandatory visible-page bitmap at its current scale is excluded.
 const NEIGHBOR_CACHE_BUDGET: usize = 64 * 1024 * 1024;
 
+/// Teto de superfícies de todas as abas juntas. O teto por aba acima não
+/// limita N abas: oito documentos abertos somavam N × até 80 MiB. A aba ativa
+/// nunca entra na conta da evicção; as outras guardam só a página que mostram.
+const TABS_SURFACE_BUDGET: usize = 192 * 1024 * 1024;
+
 /// Larguras do chrome (espelham `view.rs`); base da geometria do contínuo.
 pub(crate) const PAGES_PANEL_W: f32 = 132.0;
 pub(crate) const SIG_PANEL_W: f32 = 220.0;
@@ -2043,6 +2048,38 @@ impl Tabs {
         &mut self.docs
     }
 
+    /// Teto global de superfícies (CLA-38): a aba ativa fica intacta e as
+    /// outras cedem, começando pela mais distante na faixa, até caber.
+    fn enforce_surface_budget(&mut self) {
+        self.enforce_surface_budget_with(TABS_SURFACE_BUDGET);
+    }
+
+    fn enforce_surface_budget_with(&mut self, budget: usize) {
+        let mut total: usize = self.docs.iter().map(Ready::cached_bytes).sum();
+        if total <= budget {
+            return;
+        }
+        let mut victims: Vec<usize> = (0..self.docs.len())
+            .filter(|index| *index != self.active)
+            .collect();
+        victims.sort_by_key(|index| std::cmp::Reverse(index.abs_diff(self.active)));
+        // Primeiro passo: cada aba de trás guarda só a página que mostra.
+        for &index in &victims {
+            total -= self.docs[index].drop_background_surfaces();
+            if total <= budget {
+                return;
+            }
+        }
+        // Segundo passo: com dezenas de abas nem a página que cada uma mostra
+        // cabe; elas soltam tudo e a próxima ativação re-renderiza.
+        for index in victims {
+            total -= self.docs[index].drop_all_surfaces();
+            if total <= budget {
+                break;
+            }
+        }
+    }
+
     pub fn open_error(&self) -> Option<&str> {
         self.open_error.as_deref()
     }
@@ -3056,6 +3093,10 @@ impl SurfaceCache {
         self.pages.retain(|page, _| keep.contains(page));
     }
 
+    fn clear(&mut self) {
+        self.pages.clear();
+    }
+
     fn neighbor_bytes(&self, visible: u32) -> usize {
         self.pages
             .iter()
@@ -3075,6 +3116,11 @@ impl SurfaceCache {
             .get(&page)
             .map(CachedSurface::byte_size)
             .unwrap_or(0)
+    }
+
+    /// Bytes RGBA de tudo o que esta aba segura.
+    fn bytes(&self) -> usize {
+        self.pages.values().map(CachedSurface::byte_size).sum()
     }
 
     fn enforce_neighbor_budget(&mut self, visible: u32, budget: usize) {
@@ -3130,6 +3176,11 @@ impl ThumbCache {
     fn retain_pages(&mut self, keep: &HashSet<u32>) {
         self.entries.retain(|(page, _), _| keep.contains(page));
         self.enforce_budget(THUMB_CACHE_BUDGET);
+    }
+
+    /// Bytes RGBA de tudo o que esta aba segura.
+    fn bytes(&self) -> usize {
+        self.entries.values().map(|(_, s)| s.byte_size()).sum()
     }
 
     /// LRU com teto em MB: estoura o orçamento, sai a entrada mais antiga
@@ -4611,6 +4662,7 @@ impl Session {
                         }
                     }
                     ready.evict_unused();
+                    tabs.enforce_surface_budget();
                 }
                 self.schedule_work()
             }
@@ -6061,6 +6113,7 @@ impl Session {
             return Task::none();
         };
         tabs.select(index);
+        tabs.enforce_surface_budget();
         Task::batch([self.schedule_work(), self.nav_follow_active()])
     }
 
@@ -6076,6 +6129,7 @@ impl Session {
             return Task::none();
         }
         tabs.cycle(step);
+        tabs.enforce_surface_budget();
         Task::batch([self.schedule_work(), self.nav_follow_active()])
     }
 
@@ -7079,12 +7133,21 @@ fn render_task(
     page: PageNo,
     scale: Scale,
     rotation: u8,
+    background: bool,
     doc_gen: u64,
     render_gen: u64,
 ) -> Task<Message> {
     Task::perform(
         async move {
-            match tokio::task::spawn_blocking(move || engine.render(page, scale, rotation)).await {
+            match tokio::task::spawn_blocking(move || {
+                if background {
+                    engine.render_background(page, scale, rotation)
+                } else {
+                    engine.render(page, scale, rotation)
+                }
+            })
+            .await
+            {
                 Ok(Ok(surface)) => (page, scale, rotation, Some(surface)),
                 _ => (page, scale, rotation, None),
             }
@@ -7328,9 +7391,15 @@ fn pending_update(ready: PathBuf) -> update::Pending {
     {
         update::Pending::Installer(ready)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
         update::Pending::Bundle(ready)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        // Aqui não há release instalável: nada a reabrir quando a janela fechar.
+        drop(ready);
+        update::Pending::Unsupported
     }
 }
 
@@ -8191,6 +8260,30 @@ impl Ready {
         let start = self.page_at_offset(lo).index().saturating_sub(2);
         let end = (self.page_at_offset(hi).index() + 3).min(self.pages.total);
         (start, end)
+    }
+
+    /// Bytes RGBA que esta aba segura nos dois caches de superfície.
+    fn cached_bytes(&self) -> usize {
+        self.surfaces.bytes() + self.thumbs.bytes()
+    }
+
+    /// Aba em segundo plano: solta tudo menos a página que ela mostra (o
+    /// retorno à aba pinta na hora) e devolve os bytes que saíram.
+    fn drop_background_surfaces(&mut self) -> usize {
+        let before = self.cached_bytes();
+        let keep: HashSet<u32> = std::iter::once(self.visible.index()).collect();
+        self.surfaces.retain_pages(&keep);
+        self.thumbs.clear();
+        before - self.cached_bytes()
+    }
+
+    /// Aba em segundo plano, sem nem a página que mostra: a próxima ativação
+    /// re-renderiza, como a abertura de uma aba.
+    fn drop_all_surfaces(&mut self) -> usize {
+        let before = self.cached_bytes();
+        self.surfaces.clear();
+        self.thumbs.clear();
+        before - self.cached_bytes()
     }
 
     /// Páginas retidas no cache: janela do contínuo ou `visible ± 1`.
@@ -9339,6 +9432,7 @@ impl Ready {
             page,
             scale,
             rotation,
+            false,
             self.open_gen,
             self.render_gen,
         ))
@@ -9376,6 +9470,7 @@ impl Ready {
             page,
             scale,
             rotation,
+            true,
             self.open_gen,
             self.render_gen,
         ))
@@ -9442,6 +9537,7 @@ impl Ready {
                 page,
                 scale,
                 0,
+                true,
                 self.open_gen,
                 self.render_gen,
             );
@@ -9725,6 +9821,61 @@ impl EmptyState {
 
     pub fn parent(&self) -> Option<Option<PathBuf>> {
         self.cwd.as_ref().map(|cwd| parent_of(cwd, self.lang))
+    }
+}
+
+/// Ponte da bancada de desempenho (`perf_bench.rs`) para o estado real: abas e
+/// caches são privados deste módulo, e medir memória numa cópia do caminho
+/// mediria a cópia.
+#[cfg(test)]
+pub(crate) mod bench {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use crate::page::{PageEngine, PageNo, Scale};
+
+    use super::{Document, OpenSource, Tabs};
+
+    /// `docs` abas abertas do mesmo arquivo, cada uma com `pages` superfícies
+    /// presas no cache — o estado de abas em segundo plano já lidas.
+    pub(crate) fn tabs_with_pages(
+        path: &Path,
+        docs: usize,
+        pages: u32,
+        factor: f32,
+    ) -> Option<Tabs> {
+        let bytes: Arc<[u8]> = std::fs::read(path).ok()?.into();
+        let scale = Scale::from_factor(factor);
+        let mut tabs: Option<Tabs> = None;
+        for _ in 0..docs {
+            let mut ready =
+                Document::from_bytes(OpenSource::Path(path.to_path_buf()), bytes.clone()).ok()?;
+            for index in 0..pages.min(ready.page_count()) {
+                let page = PageNo::from_index(index);
+                if let Ok(surface) = ready.engine.render(page, scale, 0) {
+                    ready.cache_surface(page, scale, 0, surface);
+                }
+            }
+            tabs = Some(match tabs {
+                None => Tabs::single(ready),
+                Some(mut tabs) => {
+                    tabs.push(ready);
+                    tabs
+                }
+            });
+        }
+        tabs
+    }
+
+    /// Bytes RGBA segurados pelos dois caches de superfície de todas as abas.
+    pub(crate) fn cache_bytes(tabs: &Tabs) -> usize {
+        tabs.docs().iter().map(|doc| doc.cached_bytes()).sum()
+    }
+
+    /// Aplica o teto global e devolve o que sobrou.
+    pub(crate) fn enforce_surface_budget(tabs: &mut Tabs) -> usize {
+        tabs.enforce_surface_budget();
+        cache_bytes(tabs)
     }
 }
 
@@ -16374,6 +16525,77 @@ mod tests {
         assert!(thumbs.get(PageNo::from_index(1), scale).is_none());
         assert!(thumbs.get(PageNo::from_index(2), scale).is_some());
         assert!(thumbs.get(PageNo::from_index(3), scale).is_some());
+    }
+
+    /// Teto global (CLA-38): com N abas acima do orçamento, as de trás soltam
+    /// tudo menos a página que mostram e a ativa fica intocada.
+    #[test]
+    fn tabs_budget_evicts_background_tabs_and_keeps_active() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../public/samples/guia-folio.pdf");
+        let Some(mut tabs) = super::bench::tabs_with_pages(&path, 3, 3, 1.0) else {
+            return;
+        };
+        if tabs.active().cached_bytes() == 0 {
+            return;
+        }
+        let active_bytes = tabs.active().cached_bytes();
+        let total = super::bench::cache_bytes(&tabs);
+        assert!(total > active_bytes, "as abas de trás seguram páginas");
+        // Orçamento que só a aba ativa cabe: as de trás cedem primeiro a
+        // página que não estão mostrando, e, se ainda faltar, tudo.
+        tabs.enforce_surface_budget_with(active_bytes + 1024);
+        assert_eq!(
+            tabs.active().cached_bytes(),
+            active_bytes,
+            "a aba ativa cedeu superfície"
+        );
+        for (index, ready) in tabs.docs().iter().enumerate() {
+            if index == tabs.active_index() {
+                continue;
+            }
+            assert_eq!(ready.cached_bytes(), 0, "aba {index} ainda segura página");
+        }
+        assert!(super::bench::cache_bytes(&tabs) < total);
+    }
+
+    /// Primeiro passo do teto: com o orçamento um byte abaixo do total, só a
+    /// aba mais distante cede, e só o que não está mostrando.
+    #[test]
+    fn tabs_budget_drops_the_farthest_tab_first() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../public/samples/guia-folio.pdf");
+        let Some(mut tabs) = super::bench::tabs_with_pages(&path, 4, 3, 1.0) else {
+            return;
+        };
+        if tabs.docs().len() < 4 {
+            return;
+        }
+        let active = tabs.active_index();
+        let farthest = 0usize;
+        let near = active - 1;
+        let total = super::bench::cache_bytes(&tabs);
+        let active_bytes = tabs.active().cached_bytes();
+        let near_bytes = tabs.docs()[near].cached_bytes();
+        let shown = tabs.docs()[farthest]
+            .surfaces
+            .page_bytes(tabs.docs()[farthest].visible.index());
+        assert!(
+            tabs.docs()[farthest].cached_bytes() > shown,
+            "a mais distante devia guardar mais que a página que mostra"
+        );
+        tabs.enforce_surface_budget_with(total - 1);
+        assert_eq!(
+            tabs.docs()[farthest].cached_bytes(),
+            shown,
+            "a mais distante devia guardar só a página que mostra"
+        );
+        assert_eq!(
+            tabs.docs()[near].cached_bytes(),
+            near_bytes,
+            "a vizinha da ativa cedeu sem precisar"
+        );
+        assert_eq!(tabs.active().cached_bytes(), active_bytes, "a ativa cedeu");
     }
 
     #[test]
