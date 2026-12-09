@@ -1603,7 +1603,7 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
                     .line_height(body.line_height)
                     .color(t.muted),
             )
-            .padding(Padding::from([2, 5]))
+            .padding(Padding::from([4, 6]))
             .style(kiri::ibtn_style(t, false))
             .on_press(Message::CloseTab(ready.active_index())),
             if cfg!(target_os = "macos") {
@@ -1613,10 +1613,21 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
             },
             Position::Bottom,
         ));
+        // Padding da pílula: 1 de moldura em cima, à direita e embaixo (o
+        // hover do × não encosta na borda, como na faixa de abas) e 9 à
+        // esquerda, o mesmo inset do nome na faixa (1 + 8): antes o nome
+        // nascia a 1 px do canto arredondado e parecia cortado. O × leva
+        // [4, 6] para medir os 24 da caixa (26 − 2 de moldura): com [2, 5] o
+        // conteúdo tinha 20 e o texto ficava 4 px acima do centro.
         let doc_pill = container(doc_row)
-            .padding(1)
+            .padding(Padding {
+                top: 1.0,
+                right: 1.0,
+                bottom: 1.0,
+                left: 9.0,
+            })
             .height(Length::Fixed(kiri::TAB_PILL_HEIGHT))
-            .style(kiri::bar_tab_style(t));
+            .style(kiri::tab_pill_style(t, true));
         // Busca (zona final, spec §5): campo próprio, 24 de altura, raio
         // pílula. A navegação (contador + ‹ ›) fica dentro do campo.
         let search = container(
