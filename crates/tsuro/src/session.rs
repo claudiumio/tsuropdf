@@ -4077,10 +4077,14 @@ impl Session {
                 Task::none()
             }
             Message::PositionResume(index) => {
-                if let Session::Ready(tabs) = self {
-                    tabs.active_mut().resume_position(index);
-                }
-                Task::none()
+                let follow = if let Session::Ready(tabs) = self {
+                    let ready = tabs.active_mut();
+                    ready.resume_position(index);
+                    nav_follow(ready)
+                } else {
+                    Task::none()
+                };
+                Task::batch([self.schedule_work(), follow])
             }
             Message::PositionDismiss => {
                 if let Session::Ready(tabs) = self {
@@ -9459,7 +9463,15 @@ impl Ready {
         self.zoom = pos.zoom;
         self.view_mode = pos.mode;
         let idx = pos.page.min(self.pages.total.saturating_sub(1));
-        self.go_to(PageNo::from_index(idx));
+        self.visible = PageNo::from_index(idx);
+        // Sem passar por `go_to`: retomar pode cair na página já visível, e
+        // mesmo assim o bitmap e a rolagem têm de sair agora, não no próximo
+        // gesto. A geração nova é o que o pedido de render enxerga.
+        self.bump_render_gen();
+        self.sync_page_input();
+        if self.view_mode == ViewMode::Continuous {
+            self.doc_scroll_y = self.page_offset(self.visible);
+        }
         self.history.reset(self.visible);
         self.save_position_at(Some(origin.as_path()));
     }
@@ -15713,8 +15725,13 @@ mod tests {
             assert_eq!(offer.candidates[0].0, origin);
             assert_eq!(offer.candidates[0].1.page, page);
 
+            let gen_before = reopened.render_gen;
             reopened.resume_position(0);
             assert_eq!(reopened.visible.index(), page, "aceite aplica a página");
+            assert_ne!(
+                reopened.render_gen, gen_before,
+                "aceite reabre a geração: o render da página sai sem outro gesto"
+            );
             assert!(reopened.position_offer.is_none());
             let entries = crate::positions::read_positions();
             assert!(
@@ -15832,14 +15849,69 @@ mod tests {
             apply(&mut session, Message::PositionDismiss);
             assert!(active_ready(&session).position_offer.is_none());
             assert_eq!(active_ready(&session).visible.index(), 0);
+        });
+    }
 
-            // Esc no cartão faz o mesmo.
-            let mut again = open_like_window(&moved);
-            again.restore_position();
-            assert!(again.position_offer.is_some());
-            let mut session = Session::Ready(Tabs::single(again));
+    /// Aceitar pelo handler reprograma o render e a rolagem da página
+    /// retomada: ela não espera o próximo gesto para sair do placeholder.
+    #[test]
+    fn accepting_the_offer_schedules_the_render_of_the_resumed_page() {
+        moved_case("accept", |root| {
+            let origin = copy_pdf(root, "origem.pdf");
+            let mut first = open_like_window(&origin);
+            first.visible = PageNo::from_index(2);
+            first.view_mode = ViewMode::Continuous;
+            first.save_position();
+            let moved = root.join("movido.pdf");
+            std::fs::rename(&origin, &moved).unwrap();
+
+            let mut reopened = open_like_window(&moved);
+            reopened.restore_position();
+            let offered = reopened.position_offer.as_ref().unwrap().candidates[0]
+                .1
+                .page;
+            let gen_before = reopened.render_gen;
+            let offset_before = reopened.doc_scroll_y;
+            let mut session = Session::Ready(Tabs::single(reopened));
+            apply(&mut session, Message::PositionResume(0));
+
+            let ready = active_ready(&session);
+            assert_eq!(ready.visible.index(), offered, "página da oferta aplicada");
+            assert_eq!(ready.view_mode, ViewMode::Continuous);
+            assert_ne!(
+                ready.render_gen, gen_before,
+                "geração nova: o render da página retomada é pedido agora"
+            );
+            assert_eq!(
+                ready.doc_scroll_y,
+                ready.page_offset(ready.visible),
+                "rolagem ancorada na página retomada"
+            );
+            assert_ne!(ready.doc_scroll_y, offset_before);
+        });
+    }
+
+    /// Esc no cartão equivale a "Começar do início".
+    #[test]
+    fn escape_dismisses_the_offer_without_touching_the_store() {
+        moved_case("esc", |root| {
+            let origin = copy_pdf(root, "origem.pdf");
+            let mut first = open_like_window(&origin);
+            first.visible = PageNo::from_index(2);
+            first.save_position();
+            let moved = root.join("movido.pdf");
+            std::fs::rename(&origin, &moved).unwrap();
+            let before = crate::positions::read_positions();
+
+            let mut reopened = open_like_window(&moved);
+            reopened.restore_position();
+            assert!(reopened.position_offer.is_some());
+            let mut session = Session::Ready(Tabs::single(reopened));
             apply(&mut session, Message::ClosePrintDialog);
             assert!(active_ready(&session).position_offer.is_none());
+            assert_eq!(active_ready(&session).visible.index(), 0);
+            let after = crate::positions::read_positions();
+            assert_eq!(after.len(), before.len(), "Esc não migra nem apaga");
         });
     }
 
