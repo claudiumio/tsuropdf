@@ -72,6 +72,20 @@ fn annot_row_visible(width: f32) -> bool {
     width >= ANNOT_ROW_MIN_WIDTH
 }
 
+/// Abaixo desta largura a pílula transitória Voltar não entra na faixa. O
+/// orçamento é o bloco esquerdo com anotar (~872 px, a dobra de 880) mais a
+/// pílula no pior caso: o rótulo mais largo entre os dois idiomas
+/// (`Back to p. 999` / `Voltar p. 9999`, Inter Medium 13 px, ~95-100 px) +
+/// ícone 14 + vão 4 + padding 20 ≈ 136 px, o que pede ~1008 px. O limiar é a
+/// largura em que a janela abre (`1024×768`), com folga de 16 px; entre 1000 e
+/// 1023 a pílula ficaria 8 px larga demais, então ela espera. Números de
+/// métrica do rótulo, não de uma captura.
+const BACK_HINT_MIN_WIDTH: f32 = 1024.0;
+
+fn back_hint_visible(width: f32) -> bool {
+    width >= BACK_HINT_MIN_WIDTH
+}
+
 /// Largura que o grupo de ferramenta (issue #274) ocupa na faixa, em px
 /// lógicos, medida da plataforma corrente. A geometria sai do `Spec` do
 /// segmentado, a mesma fonte que o `view()` pinta, então a conta não pode
@@ -1317,6 +1331,15 @@ fn shield_toggle(ready: &Ready, t: Tokens) -> Element<'_, Message> {
 /// dobra sem renderizar a janela.
 pub(crate) fn command_row_left<'a>(ready: &'a Ready, t: Tokens) -> Vec<Element<'a, Message>> {
     let mut left = vec![pager_pill(ready, t), kiri::vsep(t), zoom_segment(ready, t)];
+    // A pílula Voltar tem orçamento próprio de largura (o do anotar mais a
+    // própria pílula): abaixo dele ela não entra e o comando segue no
+    // atalho, no mouse e no ⋯.
+    if back_hint_visible(ready.viewport().width) {
+        if let Some(pill) = back_hint_pill(ready, t) {
+            left.push(kiri::vsep(t));
+            left.push(pill);
+        }
+    }
     if annot_row_visible(ready.viewport().width) {
         // Grupo de ferramenta + segmento de anotar no mesmo bloco (issue
         // #274): os dois escoam juntos abaixo de 880. Fio entre eles para
@@ -1327,6 +1350,42 @@ pub(crate) fn command_row_left<'a>(ready: &'a Ready, t: Tokens) -> Vec<Element<'
         left.push(annot_segment(ready, t));
     }
     left
+}
+
+/// Ação transitória Voltar depois de um salto (F-NAV-01): nomeia a página de
+/// origem e some sozinha. Clique e cursor não pegam foco; o mesmo comando está
+/// no atalho, no ⋯ e nos botões voltar/avançar do mouse.
+fn back_hint_pill<'a>(ready: &Ready, t: Tokens) -> Option<Element<'a, Message>> {
+    let hint = ready.back_hint?;
+    let body = kiri::text_style(kiri::TextKind::Body, false);
+    let label = match t.lang {
+        Lang::Pt => format!("Voltar p. {}", hint.origin),
+        Lang::En => format!("Back to p. {}", hint.origin),
+    };
+    let icon: Element<'a, Message> = kiri::ori_icon("chevron-left", 14.0, t.accent);
+    let pill = row![
+        icon,
+        text(label)
+            .size(body.size)
+            .line_height(body.line_height)
+            .font(crate::font::inter(font::Weight::Medium))
+            .color(t.ink),
+    ]
+    .spacing(4)
+    .align_y(Alignment::Center);
+    Some(
+        mouse_area(
+            container(pill)
+                .height(Length::Fixed(28.0))
+                .align_y(Alignment::Center)
+                .padding(Padding::from([0, 10]))
+                .style(kiri::pill_style(t)),
+        )
+        .on_press(Message::HistoryBack)
+        .on_enter(Message::BackHintHover(true))
+        .on_exit(Message::BackHintHover(false))
+        .into(),
+    )
 }
 
 fn command_row(ready: &Ready, t: Tokens) -> Element<'_, Message> {

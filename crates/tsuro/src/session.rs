@@ -117,6 +117,10 @@ const HOME_LISTING_THUMBS: usize = 24;
 /// (some entre 1 e 2 s depois do último movimento).
 const HUD_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// Quantos tiques (`HUD_TICK`) a ação transitória Voltar fica na faixa antes
+/// de sumir sozinha. O cursor sobre ela renova (F-NAV-01).
+const BACK_HINT_TICKS: u8 = 6;
+
 /// HUD flutuante (página e zoom), da janela: aparece no primeiro movimento
 /// do mouse e some parado. Mover o mouse não vira mensagem a cada pixel —
 /// só a primeira de cada tique (`wants_cursor`), para não reconstruir a
@@ -270,7 +274,7 @@ fn export_annotations(
     })
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ZoomFactor(f32);
 
 impl ZoomFactor {
@@ -283,7 +287,7 @@ impl ZoomFactor {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Zoom {
     Width,
     Page,
@@ -1875,58 +1879,95 @@ fn hit_excerpt(pages: &[Option<TextLayer>], hit: &crate::search::Hit) -> String 
     excerpt
 }
 
-/// Pilha de páginas visitadas, como um navegador: `current()` é onde o leitor
+/// Um ponto do histórico: a página e o contexto de leitura que um retorno tem
+/// de restaurar. Guardar só a página devolvia o leitor ao topo de uma página
+/// longa, no zoom/modo girado errado (F-NAV-01).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HistoryEntry {
+    page: PageNo,
+    /// Offset `[x, y]` do painel no instante em que o ponto foi deixado.
+    scroll: [f32; 2],
+    zoom: Zoom,
+    mode: ViewMode,
+    rotation: u8,
+}
+
+impl HistoryEntry {
+    /// Ponto de abertura: página 1, sem rolagem, no padrão do documento.
+    fn initial() -> Self {
+        Self {
+            page: PageNo::first(),
+            scroll: [0.0, 0.0],
+            zoom: Zoom::Open,
+            mode: ViewMode::default(),
+            rotation: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn page_only(page: PageNo) -> Self {
+        Self {
+            page,
+            ..Self::initial()
+        }
+    }
+}
+
+/// Pilha de pontos visitados, como um navegador: `current()` é onde o leitor
 /// está. Separada do `Ready` para poder ser testada sem documento.
 #[derive(Debug, Clone)]
 struct History {
-    pages: Vec<PageNo>,
+    entries: Vec<HistoryEntry>,
     pos: usize,
 }
 
 impl History {
-    fn new(page: PageNo) -> Self {
+    fn new(entry: HistoryEntry) -> Self {
         Self {
-            pages: vec![page],
+            entries: vec![entry],
             pos: 0,
         }
     }
 
     /// Tamanho da pilha (inclui o "futuro" ainda não descartado).
+    #[cfg(test)]
     fn len(&self) -> usize {
-        self.pages.len()
+        self.entries.len()
     }
 
-    fn current(&self) -> PageNo {
-        self.pages[self.pos]
+    fn current(&self) -> HistoryEntry {
+        self.entries[self.pos]
     }
 
-    /// Visita efetiva: descarta o "futuro" e ignora repetição consecutiva.
-    fn visit(&mut self, page: PageNo) {
-        if page == self.current() {
+    /// Registra onde o leitor está agora. Mesma página atualiza o contexto (a
+    /// rolagem mudou) sem empilhar; outra página descarta o "futuro" e entra.
+    fn visit(&mut self, entry: HistoryEntry) {
+        if entry.page == self.current().page {
+            self.entries[self.pos] = entry;
             return;
         }
-        self.pages.truncate(self.pos + 1);
-        self.pages.push(page);
-        self.pos = self.pages.len() - 1;
+        self.entries.truncate(self.pos + 1);
+        self.entries.push(entry);
+        self.pos = self.entries.len() - 1;
     }
 
     /// Um passo (`forward` = avançar); `None` no limite.
-    fn step(&mut self, forward: bool) -> Option<PageNo> {
+    fn step(&mut self, forward: bool) -> Option<HistoryEntry> {
         let next = if forward {
             self.pos.checked_add(1)?
         } else {
             self.pos.checked_sub(1)?
         };
-        if next >= self.pages.len() {
+        if next >= self.entries.len() {
             return None;
         }
         self.pos = next;
-        Some(self.pages[next])
+        Some(self.entries[next])
     }
 
-    /// Reinicia a pilha numa página (abrir documento ou restaurar posição).
-    fn reset(&mut self, page: PageNo) {
-        *self = Self::new(page);
+    /// Reinicia a pilha num ponto (abrir documento ou restaurar posição).
+    fn reset(&mut self, entry: HistoryEntry) {
+        *self = Self::new(entry);
     }
 
     fn can_back(&self) -> bool {
@@ -1934,8 +1975,30 @@ impl History {
     }
 
     fn can_forward(&self) -> bool {
-        self.pos + 1 < self.pages.len()
+        self.pos + 1 < self.entries.len()
     }
+
+    /// Página de origem do "Voltar" (a que o retorno restauraria).
+    fn back_origin(&self) -> Option<PageNo> {
+        self.pos.checked_sub(1).map(|i| self.entries[i].page)
+    }
+
+    #[cfg(test)]
+    fn pages(&self) -> Vec<PageNo> {
+        self.entries.iter().map(|entry| entry.page).collect()
+    }
+}
+
+/// Ação transitória "Voltar" na faixa depois de um salto: diz para que página
+/// o retorno leva e some sozinha. O cursor sobre ela a segura (não some
+/// embaixo da mão); o teclado tem o mesmo comando no atalho e no menu, e a
+/// pílula nunca pega foco.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BackHint {
+    /// Página de origem, 1-based para o rótulo.
+    pub(crate) origin: u32,
+    ticks: u8,
+    hovered: bool,
 }
 
 pub enum Session {
@@ -2599,6 +2662,12 @@ pub struct Ready {
     /// Histórico voltar/avançar; `current()` acompanha `visible` (página alcançada
     /// por rolagem entra na pilha ao andar). Restaurar posição zera a pilha.
     history: History,
+    /// Ação transitória Voltar na faixa após um salto; zera ao voltar/avançar,
+    /// ao trocar de documento e quando os tiques acabam (F-NAV-01).
+    pub(crate) back_hint: Option<BackHint>,
+    /// Página (1-based) que um reload invalidou: o "Voltar" avisa em vez de
+    /// saltar para conteúdo trocado (F-NAV-01). Zera ao andar o histórico.
+    invalidated_origin: Option<u32>,
     /// Página única ou rolagem contínua (⋯ → Modo de página); restaurada ao abrir.
     pub view_mode: ViewMode,
     /// Vista girada em quartos de volta horários (0..=3, sessão; zera ao abrir).
@@ -3339,6 +3408,10 @@ pub enum Message {
     HudTick,
     /// Cursor entrou/saiu da pílula do HUD.
     HudHover(bool),
+    /// Tique da ação transitória Voltar: os tiques acabam e ela some.
+    BackHintTick,
+    /// Cursor entrou/saiu da pílula Voltar; sobre ela, ela não some.
+    BackHintHover(bool),
     /// Fecha a aba ativa (⌘W); se for a última, fecha a janela (→ `Empty`).
     CloseTabActive,
     /// Fecha a aba `usize` (o × da faixa de abas).
@@ -4141,6 +4214,18 @@ impl Session {
             Message::HudHover(hovered) => {
                 if let Session::Ready(tabs) = self {
                     tabs.hud.hover(hovered);
+                }
+                Task::none()
+            }
+            Message::BackHintTick => {
+                if let Session::Ready(ready) = self {
+                    ready.back_hint_tick();
+                }
+                Task::none()
+            }
+            Message::BackHintHover(hovered) => {
+                if let Session::Ready(ready) = self {
+                    ready.back_hint_hover(hovered);
                 }
                 Task::none()
             }
@@ -5662,13 +5747,13 @@ impl Session {
                 if let Session::Ready(ready) = self {
                     ready.history_go(false);
                 }
-                Task::batch([self.schedule_work(), self.nav_follow_active()])
+                Task::batch([self.schedule_work(), self.history_follow_active()])
             }
             Message::HistoryForward => {
                 if let Session::Ready(ready) = self {
                     ready.history_go(true);
                 }
-                Task::batch([self.schedule_work(), self.nav_follow_active()])
+                Task::batch([self.schedule_work(), self.history_follow_active()])
             }
             Message::DocScrolled { x, y } => {
                 if let Session::Ready(ready) = self {
@@ -5796,6 +5881,10 @@ impl Session {
             // Tique do HUD só com ele na tela: escondido, nada roda.
             if tabs.hud.visible() {
                 subs.push(iced::time::every(HUD_TICK).map(|_| Message::HudTick));
+            }
+            // Tique da pílula Voltar (F-NAV-01): só existe enquanto ela está lá.
+            if tabs.back_hint.is_some() {
+                subs.push(iced::time::every(HUD_TICK).map(|_| Message::BackHintTick));
             }
             // Envio de impressão (issue #204): a barra do rodapé só existe
             // enquanto o job é preparado, então o tique nasce e morre com ele.
@@ -6306,6 +6395,14 @@ impl Session {
     fn nav_follow_active(&self) -> Task<Message> {
         match self {
             Session::Ready(tabs) => nav_follow(tabs),
+            _ => Task::none(),
+        }
+    }
+
+    /// `history_follow` do documento ativo (sem aba aberta é `Task::none`).
+    fn history_follow_active(&self) -> Task<Message> {
+        match self {
+            Session::Ready(tabs) => history_follow(tabs),
             _ => Task::none(),
         }
     }
@@ -7093,6 +7190,14 @@ fn window_event(event: Event, status: event::Status, id: window::Id) -> Option<M
         Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
             Some(Message::ModifiersChanged(modifiers))
         }
+        // Botões voltar/avançar do mouse (4/5) são histórico, não rolagem:
+        // o mesmo comando do atalho (F-NAV-01).
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Back)) => {
+            Some(Message::HistoryBack)
+        }
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Forward)) => {
+            Some(Message::HistoryForward)
+        }
         _ => None,
     }
 }
@@ -7163,6 +7268,7 @@ fn the_app_sent_it(message: &Message) -> bool {
             | Message::LoadingTick
             | Message::FileTick
             | Message::HudTick
+            | Message::BackHintTick
             | Message::PrintSendingTick
             | Message::CheckpointDue { .. }
             | Message::Opened { .. }
@@ -7407,6 +7513,31 @@ fn nav_follow(ready: &Ready) -> Task<Message> {
             y: ready.page_offset(ready.visible),
         },
     )
+}
+
+/// Âncora que um passo no histórico pede ao painel, quando há documento. Vale
+/// nos dois modos: página única e contínuo usam o mesmo `doc_scroll_id`, e o
+/// offset guardado está nas coordenadas do modo da entrada — o mesmo que
+/// `restore_entry` restaura junto com a rolagem. Sem isto, uma origem em
+/// página única nunca chegava ao scrollable e `doc_scroll_y` divergia dele.
+fn history_scroll_target(ready: &Ready) -> Option<scrollable::AbsoluteOffset> {
+    if ready.pages.total == 0 {
+        return None;
+    }
+    Some(scrollable::AbsoluteOffset {
+        x: ready.doc_scroll_x,
+        y: ready.doc_scroll_y,
+    })
+}
+
+/// Depois de um passo no histórico, rola o painel até a âncora restaurada: a
+/// entrada guarda a rolagem, e `nav_follow` levaria ao topo da página,
+/// apagando justamente o que o retorno devolveu.
+fn history_follow(ready: &Ready) -> Task<Message> {
+    let Some(offset) = history_scroll_target(ready) else {
+        return Task::none();
+    };
+    scrollable::scroll_to(crate::view::doc_scroll_id(), offset)
 }
 
 pub(crate) fn keyboard_message(
@@ -9227,12 +9358,13 @@ impl Ready {
         }
         // Antes de trocar de página: a rolagem atual decide se o trecho cabe.
         let scroll = self.annotation_scroll(&annot);
-        self.history.visit(self.visible);
+        // `navigate_to` já deixa a origem (com a rolagem viva) no histórico.
         self.navigate_to(annot.page);
         // A continuidade põe a página no topo em `navigate_to`; o trecho
-        // substitui essa posição.
+        // substitui essa posição, e a entrada do destino guarda a posição real.
         self.doc_scroll_x = scroll[0];
         self.doc_scroll_y = scroll[1];
+        self.history.visit(self.live_entry());
         self.annot_cursor = Some(id);
         if self.annot_excerpt(&annot).is_some() {
             self.selection = Some(Selection {
@@ -9344,9 +9476,34 @@ impl Ready {
         }
     }
 
+    /// O ponto de leitura de agora: página, rolagem, zoom, modo e rotação.
+    /// É o que a pilha guarda e o que um retorno restaura (F-NAV-01).
+    fn live_entry(&self) -> HistoryEntry {
+        HistoryEntry {
+            page: self.visible,
+            scroll: [self.doc_scroll_x, self.doc_scroll_y],
+            zoom: self.zoom,
+            mode: self.view_mode,
+            rotation: self.view_rotation,
+        }
+    }
+
+    /// Salta para `page` guardando o contexto da origem no histórico.
     fn navigate_to(&mut self, page: PageNo) {
+        let origin = self.live_entry();
         if self.go_to(page) {
-            self.history.visit(self.visible);
+            // A origem entra com o contexto vivo (a rolagem inclusive): é o que
+            // o Voltar precisa devolver; o destino entra como página alcançada.
+            self.history.visit(origin);
+            self.history.visit(self.live_entry());
+            self.invalidated_origin = None;
+            // Passo de página (diferença 1) é leitura em sequência e não pede
+            // "Voltar"; só um salto de verdade mostra a pílula com a origem.
+            if self.visible.index().abs_diff(origin.page.index()) > 1 {
+                self.arm_back_hint();
+            } else {
+                self.back_hint = None;
+            }
             self.save_position();
         }
     }
@@ -9373,16 +9530,91 @@ impl Ready {
         true
     }
 
-    /// Um passo no histórico (`forward` = avançar). Limites são no-op.
+    /// Um passo no histórico (`forward` = avançar), devolvendo página, rolagem,
+    /// zoom, modo e rotação guardados na entrada. Pilha vazia é no-op calado;
+    /// origem que o reload invalidou avisa em vez de saltar (F-NAV-01).
     fn history_go(&mut self, forward: bool) {
+        let can_step = if forward {
+            self.history.can_forward()
+        } else {
+            self.history.can_back()
+        };
+        if !can_step {
+            if let Some(origin) = self.invalidated_origin.take() {
+                self.report_invalid_origin(origin);
+            }
+            return;
+        }
         // Página alcançada por rolagem (fora da pilha) entra antes de andar, para
         // o "voltar" cair de fato na página anterior; repetida é ignorada.
-        self.history.visit(self.visible);
-        let Some(page) = self.history.step(forward) else {
+        self.history.visit(self.live_entry());
+        let Some(entry) = self.history.step(forward) else {
             return;
         };
-        self.go_to(page);
+        self.invalidated_origin = None;
+        self.restore_entry(entry);
+        // A pílula passa a apontar a origem que sobrou (ou some com a pilha).
+        self.arm_back_hint();
         self.save_position();
+    }
+
+    /// Devolve a vista ao ponto guardado na entrada.
+    fn restore_entry(&mut self, entry: HistoryEntry) {
+        let max = self.pages.total.saturating_sub(1);
+        self.visible = PageNo::from_index(entry.page.index().min(max));
+        self.zoom = entry.zoom;
+        self.view_mode = entry.mode;
+        self.view_rotation = entry.rotation;
+        self.doc_scroll_x = entry.scroll[0];
+        self.doc_scroll_y = entry.scroll[1];
+        self.bump_render_gen();
+        self.sync_page_input();
+    }
+
+    /// Mostra a ação transitória Voltar com a página de origem, se há para onde
+    /// voltar. Sem origem ela não aparece.
+    fn arm_back_hint(&mut self) {
+        self.back_hint = self.history.back_origin().map(|page| BackHint {
+            origin: page.index() + 1,
+            ticks: BACK_HINT_TICKS,
+            hovered: false,
+        });
+    }
+
+    /// Um tique da pílula Voltar: some quando os tiques acabam, salvo com o
+    /// cursor sobre ela — aí os tiques renascem, sem nunca tomar foco.
+    fn back_hint_tick(&mut self) {
+        let Some(hint) = self.back_hint.as_mut() else {
+            return;
+        };
+        if hint.hovered {
+            hint.ticks = BACK_HINT_TICKS;
+            return;
+        }
+        hint.ticks = hint.ticks.saturating_sub(1);
+        if hint.ticks == 0 {
+            self.back_hint = None;
+        }
+    }
+
+    fn back_hint_hover(&mut self, hovered: bool) {
+        if let Some(hint) = self.back_hint.as_mut() {
+            hint.hovered = hovered;
+            if hovered {
+                hint.ticks = BACK_HINT_TICKS;
+            }
+        }
+    }
+
+    /// Avisa que a origem do retorno saiu do documento (o reload zerou o
+    /// histórico): o Voltar não pode saltar para conteúdo trocado (F-NAV-01).
+    fn report_invalid_origin(&mut self, origin: u32) {
+        self.save_status = Some(match self.lang {
+            Lang::Pt => {
+                format!("Retorno à página {origin} indisponível: o documento foi recarregado.")
+            }
+            Lang::En => format!("Return to page {origin} unavailable: the document was reloaded."),
+        });
     }
 
     pub fn can_history_back(&self) -> bool {
@@ -9449,7 +9681,7 @@ impl Ready {
             // Primeira renderização já parte da página restaurada.
             self.doc_scroll_y = self.page_offset(self.visible);
         }
-        self.history.reset(self.visible);
+        self.history.reset(self.live_entry());
     }
 
     /// Aceite da oferta: aplica a posição da candidata `index` e grava a
@@ -9473,7 +9705,7 @@ impl Ready {
         if self.view_mode == ViewMode::Continuous {
             self.doc_scroll_y = self.page_offset(self.visible);
         }
-        self.history.reset(self.visible);
+        self.history.reset(self.live_entry());
         self.save_position_at(Some(origin.as_path()));
     }
 
@@ -9495,6 +9727,9 @@ impl Ready {
         );
         let recents = std::mem::take(&mut self.recents);
         let render_gen = self.render_gen;
+        // A origem que o reload invalida: o histórico zera com o documento, mas
+        // um Voltar precisa avisar em vez de saltar para conteúdo trocado.
+        let origin = self.history.back_origin().map(|page| page.index() + 1);
         *self = fresh;
         self.zoom = zoom;
         self.view_mode = view_mode;
@@ -9514,7 +9749,8 @@ impl Ready {
             // Topo da página, como na abertura: a posição intra-página se perde.
             self.doc_scroll_y = self.page_offset(self.visible);
         }
-        self.history.reset(self.visible);
+        self.history.reset(self.live_entry());
+        self.invalidated_origin = origin;
         self.sync_page_input();
         self.save_status = Some(
             self.lang
@@ -10031,7 +10267,9 @@ impl Document {
             signatures,
             zoom: Zoom::Open,
             visible: PageNo::first(),
-            history: History::new(PageNo::first()),
+            history: History::new(HistoryEntry::initial()),
+            back_hint: None,
+            invalidated_origin: None,
             view_mode: ViewMode::default(),
             view_rotation: 0,
             page_input: String::new(),
@@ -11400,7 +11638,7 @@ mod tests {
             _ => unreachable!(),
         };
         let hist_len = |s: &Session| match s {
-            Session::Ready(r) => (r.history.pages.len(), r.history.pos),
+            Session::Ready(r) => (r.history.pages().len(), r.history.pos),
             _ => unreachable!(),
         };
         assert_eq!(hist_len(&session), (1, 0));
@@ -11484,6 +11722,141 @@ mod tests {
         let _ = std::fs::remove_file(&file);
     }
 
+    /// O salto guarda o contexto da origem e o retorno o devolve inteiro —
+    /// rolagem, zoom, modo e rotação — sem duplicar entrada na pilha, e a
+    /// pílula transitória nomeia a página de origem (F-NAV-01).
+    #[test]
+    fn history_back_restores_reading_context() {
+        let Some(mut ready) = paged_ready() else {
+            return;
+        };
+        assert!(
+            ready.page_count() >= 3,
+            "o salto de contexto precisa de 3 páginas, veio {}",
+            ready.page_count()
+        );
+        with_temp_positions("history-context", || {
+            ready.view_mode = ViewMode::Continuous;
+            ready.zoom = Zoom::Manual(ZoomFactor::new(1.25));
+            ready.view_rotation = 2;
+            ready.doc_scroll_y = 480.0;
+            ready.history.reset(ready.live_entry());
+            ready.navigate_to(PageNo::from_index(2));
+            assert_eq!(ready.history.len(), 2, "um salto, uma entrada nova");
+            assert_eq!(
+                ready.back_hint.map(|hint| hint.origin),
+                Some(1),
+                "a pílula nomeia a página de origem (1-based)"
+            );
+            // No destino o leitor muda de contexto (zoom, modo, rotação,
+            // rolagem): o retorno devolve o da origem, não o de agora.
+            ready.zoom = Zoom::Manual(ZoomFactor::new(2.0));
+            ready.view_mode = ViewMode::Single;
+            ready.view_rotation = 0;
+            ready.doc_scroll_y = ready.page_offset(ready.visible);
+            ready.doc_scroll_x = 33.0;
+            ready.history_go(false);
+            assert_eq!(ready.visible, PageNo::first());
+            assert_eq!(ready.view_mode, ViewMode::Continuous);
+            assert_eq!(zoom_factor(&ready), 1.25);
+            assert_eq!(ready.view_rotation, 2);
+            assert_eq!(ready.doc_scroll_y, 480.0);
+            assert_eq!(ready.doc_scroll_x, 0.0);
+            assert_eq!(ready.history.len(), 2, "voltar não empilha");
+            assert!(!ready.can_history_back());
+        });
+    }
+
+    /// Saltos encadeados: cada Voltar anda um passo e devolve o contexto
+    /// daquele ponto, sem pular direto para a primeira origem (F-NAV-01).
+    #[test]
+    fn nested_jumps_walk_back_one_context_at_a_time() {
+        let Some(mut ready) = paged_ready() else {
+            return;
+        };
+        assert!(
+            ready.page_count() >= 3,
+            "saltos encadeados precisam de 3 páginas, veio {}",
+            ready.page_count()
+        );
+        ready.view_mode = ViewMode::Continuous;
+        ready.doc_scroll_y = 100.0;
+        ready.history.reset(ready.live_entry());
+        ready.navigate_to(PageNo::from_index(1));
+        let mid = ready.page_offset(ready.visible) + 55.0;
+        ready.doc_scroll_y = mid;
+        ready.navigate_to(PageNo::from_index(2));
+        assert_eq!(ready.history.len(), 3, "dois saltos, duas entradas novas");
+        ready.history_go(false);
+        assert_eq!(ready.visible, PageNo::from_index(1));
+        assert_eq!(ready.doc_scroll_y, mid);
+        ready.history_go(false);
+        assert_eq!(ready.visible, PageNo::first());
+        assert_eq!(ready.doc_scroll_y, 100.0);
+        assert!(!ready.can_history_back());
+    }
+
+    /// O passo do histórico pede a âncora ao painel nos dois modos: página
+    /// única usa o mesmo `doc_scroll_id` do contínuo, então a rolagem
+    /// restaurada também chega lá.
+    #[test]
+    fn history_follow_requests_the_anchor_in_both_modes() {
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        ready.view_mode = ViewMode::Continuous;
+        ready.doc_scroll_x = 12.0;
+        ready.doc_scroll_y = 480.0;
+        let continuous = history_scroll_target(&ready).expect("o contínuo pede rolagem");
+        assert_eq!([continuous.x, continuous.y], [12.0, 480.0]);
+        ready.view_mode = ViewMode::Single;
+        ready.doc_scroll_x = 0.0;
+        ready.doc_scroll_y = 120.0;
+        let single = history_scroll_target(&ready).expect("página única também pede");
+        assert_eq!([single.x, single.y], [0.0, 120.0]);
+    }
+
+    /// Origem rolada em página única: o retorno devolve a âncora local da
+    /// folha e o pedido de rolagem sai nessa coordenada, não no topo.
+    #[test]
+    fn history_back_in_page_mode_requests_the_page_anchor() {
+        let Some(mut ready) = paged_ready() else {
+            return;
+        };
+        assert!(
+            ready.page_count() >= 3,
+            "origem em página única precisa de 3 páginas, veio {}",
+            ready.page_count()
+        );
+        ready.view_mode = ViewMode::Single;
+        ready.doc_scroll_y = 120.0;
+        ready.history.reset(ready.live_entry());
+        ready.navigate_to(PageNo::from_index(2));
+        // No destino o leitor rolou a folha: o Voltar tem de desfazer isso.
+        ready.doc_scroll_y = 300.0;
+        ready.history_go(false);
+        assert_eq!(ready.visible, PageNo::first());
+        assert_eq!(ready.view_mode, ViewMode::Single);
+        assert_eq!(ready.doc_scroll_y, 120.0);
+        let offset = history_scroll_target(&ready).expect("página única pede rolagem");
+        assert_eq!(offset.y, 120.0);
+    }
+
+    /// Pilha vazia: o Voltar não erra, não avisa e não mexe na vista.
+    #[test]
+    fn empty_history_back_is_a_silent_noop() {
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        ready.save_status = None;
+        let before = ready.visible;
+        ready.history_go(false);
+        ready.history_go(true);
+        assert_eq!(ready.visible, before);
+        assert!(ready.save_status.is_none(), "sem origem não há aviso");
+        assert!(ready.back_hint.is_none());
+    }
+
     /// Pilha pura (sem documento/fixture): 1→5→3, voltar/avançar, colapso,
     /// reset e página alcançada por rolagem entrando antes de andar.
     #[test]
@@ -11493,39 +11866,65 @@ mod tests {
             PageNo::from_index(4),
             PageNo::from_index(2),
         );
-        let mut history = History::new(p1);
-        assert_eq!(history.current(), p1);
-        history.visit(p5);
-        history.visit(p3);
-        assert_eq!(history.pages, vec![p1, p5, p3]);
+        let (e1, e5, e3) = (
+            HistoryEntry::page_only(p1),
+            HistoryEntry::page_only(p5),
+            HistoryEntry::page_only(p3),
+        );
+        let mut history = History::new(e1);
+        assert_eq!(history.current(), e1);
+        history.visit(e5);
+        history.visit(e3);
+        assert_eq!(history.pages(), vec![p1, p5, p3]);
         assert_eq!(history.pos, 2);
         // Voltar/avançar como navegador.
-        assert_eq!(history.step(false), Some(p5));
-        assert_eq!(history.current(), p5);
-        assert_eq!(history.step(false), Some(p1));
-        assert_eq!(history.current(), p1);
+        assert_eq!(history.step(false), Some(e5));
+        assert_eq!(history.current(), e5);
+        assert_eq!(history.step(false), Some(e1));
+        assert_eq!(history.current(), e1);
         // Limite é no-op.
         assert_eq!(history.step(false), None);
-        assert_eq!(history.current(), p1);
-        assert_eq!(history.step(true), Some(p5));
+        assert_eq!(history.current(), e1);
+        assert_eq!(history.step(true), Some(e5));
         // Visita nova descarta o "futuro".
-        history.visit(p3);
-        assert_eq!(history.pages, vec![p1, p5, p3]);
+        history.visit(e3);
+        assert_eq!(history.pages(), vec![p1, p5, p3]);
         assert!(!history.can_forward());
         // Repetida consecutiva não entra.
-        history.visit(p3);
-        assert_eq!(history.pages.len(), 3);
+        history.visit(e3);
+        assert_eq!(history.pages().len(), 3);
         // Rolagem leva a página fora da pilha: entra antes de andar.
         let p9 = PageNo::from_index(8);
-        history.visit(p9);
-        assert_eq!(history.step(false), Some(p3));
-        assert_eq!(history.step(true), Some(p9));
+        history.visit(HistoryEntry::page_only(p9));
+        assert_eq!(history.step(false), Some(e3));
+        assert_eq!(history.step(true), Some(HistoryEntry::page_only(p9)));
         // Abrir outro documento (ou restaurar posição) zera a pilha.
-        history.reset(p5);
-        assert_eq!(history.pages, vec![p5]);
+        history.reset(e5);
+        assert_eq!(history.pages(), vec![p5]);
         assert!(!history.can_back());
         assert!(!history.can_forward());
         assert_eq!(history.step(false), None);
+    }
+
+    /// A entrada carrega o contexto de leitura: voltar devolve a página com a
+    /// rolagem, o zoom, o modo e a rotação de quando ela foi deixada, não o
+    /// topo da página no padrão do documento (F-NAV-01).
+    #[test]
+    fn history_entry_keeps_reading_context() {
+        let origin = HistoryEntry {
+            page: PageNo::from_index(3),
+            scroll: [12.0, 940.0],
+            zoom: Zoom::Open,
+            mode: ViewMode::Continuous,
+            rotation: 1,
+        };
+        let mut history = History::new(origin);
+        history.visit(HistoryEntry::page_only(PageNo::from_index(9)));
+        let back = history.step(false).expect("a origem está na pilha");
+        assert_eq!(back, origin);
+        assert_eq!(back.scroll, [12.0, 940.0]);
+        assert_eq!(back.mode, ViewMode::Continuous);
+        assert_eq!(back.rotation, 1);
     }
 
     /// Busca salta para o hit e o "voltar" devolve a página original (fixture
@@ -11677,6 +12076,75 @@ mod tests {
     /// faixa deixa de receber os dois widgets do segmento (fio + anotar); em
     /// 880 ainda recebe. Mutar o `if` da dobra para sempre verdadeiro quebra
     /// este teste.
+    /// A pílula transitória só ocupa a faixa quando cabe e enquanto existe:
+    /// ela tem orçamento de largura próprio (o do anotar mais a própria
+    /// pílula), um salto a acrescenta e o fim dos tiques a devolve ao lugar
+    /// (F-NAV-01), sem sobrar espaço reservado.
+    #[test]
+    fn back_hint_takes_a_slot_only_while_it_fits_and_lives() {
+        let Some(mut ready) = paged_ready() else {
+            return;
+        };
+        assert!(
+            ready.page_count() >= 3,
+            "a pílula precisa de um salto de 2 páginas, veio {}",
+            ready.page_count()
+        );
+        let t = Tokens::for_theme(Theme::Dark, Lang::Pt);
+        ready.viewport = Viewport {
+            width: 1024.0,
+            height: 768.0,
+        };
+        let bare = crate::view::command_row_left(&ready, t).len();
+        ready.history.reset(ready.live_entry());
+        ready.navigate_to(PageNo::from_index(2));
+        assert!(ready.back_hint.is_some());
+        // A janela em que o app abre (1024×768) tem a pílula: o critério de
+        // "ação transitória indica a origem" vale no tamanho padrão.
+        assert_eq!(
+            crate::view::command_row_left(&ready, t).len(),
+            bare + 2,
+            "1024: fio + pílula Voltar"
+        );
+        // O pior caso de rótulo — três e quatro dígitos, nos dois idiomas —
+        // continua entrando nesse orçamento (a largura do texto não é medida
+        // aqui, só a decisão).
+        for origin in [999, 9999] {
+            ready.back_hint = Some(BackHint {
+                origin,
+                ticks: BACK_HINT_TICKS,
+                hovered: false,
+            });
+            assert_eq!(
+                crate::view::command_row_left(&ready, t).len(),
+                bare + 2,
+                "1024: pílula de {origin} também entra"
+            );
+        }
+        // Abaixo do orçamento ela não entra, e o comando continua no atalho,
+        // no mouse e no ⋯. 1023 é o caso que o limiar antigo (1000) deixava
+        // passar com o rótulo de três dígitos estourando a faixa.
+        for width in [1023.0, 999.0] {
+            ready.viewport.width = width;
+            assert_eq!(
+                crate::view::command_row_left(&ready, t).len(),
+                bare,
+                "{width}: a pílula fica de fora, o resto da faixa não muda"
+            );
+        }
+        ready.viewport.width = 1024.0;
+        ready.back_hint = Some(BackHint {
+            origin: 3,
+            ticks: BACK_HINT_TICKS,
+            hovered: false,
+        });
+        for _ in 0..BACK_HINT_TICKS {
+            ready.back_hint_tick();
+        }
+        assert!(ready.back_hint.is_none(), "os tiques acabam com a pílula");
+        assert_eq!(crate::view::command_row_left(&ready, t).len(), bare);
+    }
+
     #[test]
     fn command_row_folds_annotation_below_the_breakpoint() {
         let Some(mut ready) = sample_ready() else {
@@ -12316,6 +12784,28 @@ mod tests {
         );
     }
 
+    /// Botões voltar/avançar do mouse são os comandos de histórico, e só o
+    /// apertar conta: soltar não repete o passo (F-NAV-01).
+    #[test]
+    fn mouse_back_and_forward_are_history_commands() {
+        let id = window::Id::unique();
+        let press = |button| Event::Mouse(mouse::Event::ButtonPressed(button));
+        assert!(matches!(
+            window_event(press(mouse::Button::Back), event::Status::Ignored, id),
+            Some(Message::HistoryBack)
+        ));
+        assert!(matches!(
+            window_event(press(mouse::Button::Forward), event::Status::Ignored, id),
+            Some(Message::HistoryForward)
+        ));
+        assert!(window_event(
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Back)),
+            event::Status::Ignored,
+            id
+        )
+        .is_none());
+    }
+
     #[test]
     fn shift_submit_opens_on_last_hit() {
         use iced::keyboard::Modifiers;
@@ -12404,6 +12894,18 @@ mod tests {
             Status::Ignored
         )
         .is_none());
+        // Com campo focado o iced captura a seta e o atalho sai de cena em
+        // vez de brigar com o cursor do texto: o histórico não pega foco de
+        // ninguém, e um campo focado continua sendo um campo focado.
+        assert!(keyboard_message(Key::Named(Named::ArrowLeft), hist, Status::Captured).is_none());
+    }
+
+    /// A pílula Voltar nunca rouba foco: o tique dela é do app (não conta
+    /// como entrada do usuário) e o cursor sobre ela é entrada de verdade.
+    #[test]
+    fn back_hint_ticks_do_not_count_as_user_focus_input() {
+        assert!(the_app_sent_it(&Message::BackHintTick));
+        assert!(!the_app_sent_it(&Message::BackHintHover(true)));
     }
 
     #[test]
@@ -15598,7 +16100,7 @@ mod tests {
             assert_eq!(ready.view_mode, ViewMode::Continuous);
             // Contínuo restaurado já abre na página certa (janela + scroll).
             assert_eq!(ready.doc_scroll_y, ready.page_offset(ready.visible));
-            assert_eq!(ready.history.pages, vec![ready.visible]);
+            assert_eq!(ready.history.pages(), vec![ready.visible]);
             assert_eq!(ready.history.pos, 0);
         });
         let _ = std::fs::remove_file(&file);
@@ -15639,7 +16141,7 @@ mod tests {
             assert_eq!(ready.visible.index(), last);
             assert!(matches!(ready.zoom, Zoom::Page));
             assert_eq!(ready.view_mode, ViewMode::Single);
-            assert_eq!(ready.history.pages, vec![ready.visible]);
+            assert_eq!(ready.history.pages(), vec![ready.visible]);
             assert_eq!(ready.history.pos, 0);
         });
         let _ = std::fs::remove_file(&file);
@@ -15961,7 +16463,7 @@ mod tests {
                         assert_eq!(ready.view_mode, ViewMode::Continuous);
                         assert_eq!(ready.doc_scroll_y, ready.page_offset(ready.visible));
                         // Restaurar não gera entrada: a pilha reinicia aqui.
-                        assert_eq!(ready.history.pages, vec![target]);
+                        assert_eq!(ready.history.pages(), vec![target]);
                         assert_eq!(ready.history.pos, 0);
                         assert!(!ready.can_history_back());
                     }
@@ -17901,6 +18403,17 @@ mod tests {
         let (_, text) = ready.engine.page_data(PageNo::first()).ok()?;
         ready.pages.text[0] = Some(text);
         Some(ready)
+    }
+
+    /// Fixture de 16 páginas como `Ready` cru. Salto de mais de uma página e
+    /// origem em página única precisam de páginas de sobra: com o guia de 2
+    /// páginas a guarda de contagem pulava o teste em silêncio e o teste
+    /// passava sem executar nada (achado do revisor no #284).
+    fn paged_ready() -> Option<Ready> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../public/samples/sumario-folio.pdf");
+        let bytes = std::fs::read(&path).ok()?;
+        Document::from_bytes(OpenSource::Path(path), Arc::<[u8]>::from(bytes)).ok()
     }
 
     #[test]
@@ -20278,6 +20791,40 @@ mod tests {
             assert_eq!(old.save_status.as_deref(), Some("Documento atualizado."));
         });
         let _ = std::fs::remove_file(&file);
+    }
+
+    /// O reload invalida a origem do retorno: o Voltar avisa em vez de saltar
+    /// para conteúdo trocado (F-NAV-01).
+    #[test]
+    fn back_after_a_reload_reports_the_invalidated_origin() {
+        let Some(mut old) = sample_ready() else {
+            return;
+        };
+        let Some(mut fresh) = sample_ready() else {
+            return;
+        };
+        if old.page_count() < 2 {
+            return;
+        }
+        // O arquivo novo é menor: a origem do retorno sai do documento.
+        fresh.pages.total = 1;
+        fresh.pages.media.truncate(1);
+        fresh.pages.text.truncate(1);
+        let last = PageNo::from_index(old.page_count() - 1);
+        old.history.reset(old.live_entry());
+        old.navigate_to(last);
+        assert!(old.can_history_back(), "a página 1 é a origem");
+        old.apply_reload(fresh);
+        assert!(!old.can_history_back(), "o reload zera o histórico");
+        assert_eq!(old.save_status.as_deref(), Some("Documento atualizado."));
+        let before = old.visible;
+        old.history_go(false);
+        assert_eq!(old.visible, before, "não salta para conteúdo trocado");
+        let status = old.save_status.clone().unwrap_or_default();
+        assert!(
+            status.contains("página 1"),
+            "o aviso nomeia a origem, veio {status:?}"
+        );
     }
 
     #[test]
