@@ -12,6 +12,7 @@ pub mod session;
 pub mod ui;
 pub mod view;
 
+pub(crate) mod copy;
 pub(crate) mod engine;
 pub(crate) mod io_atomic;
 pub(crate) mod legacy;
