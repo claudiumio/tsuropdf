@@ -332,6 +332,9 @@ pub fn chrome(session: &Session, theme: Theme, lang: Lang) -> Element<'_, Messag
     } else if tabs.home().is_none() && tabs.recovery_prompt() {
         // Cartão de recuperação (#128): aparece na abertura, antes da paleta.
         recovery_layer(tabs.active(), t)
+    } else if tabs.home().is_none() && tabs.position_offer.is_some() {
+        // Retomada por conteúdo (#140): o arquivo abriu, a posição espera escolha.
+        position_layer(tabs.active(), t)
     } else if let Some(palette) = palette {
         palette_layer(palette, t)
     } else if let Some(dialog) = tabs.print_dialog.as_ref() {
@@ -2905,6 +2908,111 @@ fn recovery_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
         .style(kiri::sheet_style(t))
         .into()
 }
+
+/// Retomada por conteúdo (#140): cópias conhecidas do mesmo PDF têm posição.
+/// Modal como o de recuperação — o documento já abriu, a escolha vem antes.
+fn position_layer(ready: &Ready, t: Tokens) -> Element<'static, Message> {
+    let dim = container(Space::with_width(Length::Fill))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(kiri::scrim())),
+            ..container::Style::default()
+        });
+    let card = container(mouse_area(position_card(ready, t)).on_press(Message::PrintNop))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center);
+    stack![mouse_area(dim).on_press(Message::PositionDismiss), card].into()
+}
+
+fn position_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
+    let lang = t.lang;
+    let Some(offer) = ready.position_offer.as_ref() else {
+        return Space::new(Length::Shrink, Length::Shrink).into();
+    };
+    let mut body =
+        column![text(lang.pick("Retomar a leitura?", "Resume reading?")).size(16)].spacing(12);
+    let start_over = lang.pick("Começar do início", "Start from the beginning");
+    let mut buttons = row![Space::with_width(Length::Fill)]
+        .spacing(8)
+        .align_y(Alignment::Center);
+    if let [(path, pos)] = offer.candidates.as_slice() {
+        let page = pos.page + 1;
+        body = body.push(
+            text(format!(
+                "{} {} · {} {page}",
+                lang.pick("Esta cópia é igual à de", "This copy matches"),
+                path.display(),
+                lang.pick("Retomar na página", "Resume at page"),
+            ))
+            .size(13),
+        );
+        buttons = buttons.push(
+            button(text(start_over).size(13))
+                .padding(Padding::from([8, 12]))
+                .style(kiri::hud_ghost_style(t))
+                .on_press(Message::PositionDismiss),
+        );
+        buttons = buttons.push(
+            button(
+                text(format!(
+                    "{} {page}",
+                    lang.pick("Retomar na página", "Resume at page")
+                ))
+                .size(13),
+            )
+            .padding(Padding::from([8, 12]))
+            .style(kiri::hud_primary_style(t))
+            .on_press(Message::PositionResume(0)),
+        );
+    } else {
+        body = body.push(
+            text(lang.pick(
+                "Cópias conhecidas deste arquivo têm posições diferentes. Escolha uma.",
+                "Known copies of this file have different positions. Pick one.",
+            ))
+            .size(13),
+        );
+        for (index, (path, pos)) in offer
+            .candidates
+            .iter()
+            .take(POSITION_CANDIDATES)
+            .enumerate()
+        {
+            body = body.push(
+                button(
+                    text(format!(
+                        "{} — {} {}",
+                        path.display(),
+                        lang.pick("página", "page"),
+                        pos.page + 1
+                    ))
+                    .size(12),
+                )
+                .width(Length::Fill)
+                .padding(Padding::from([8, 12]))
+                .style(kiri::hud_ghost_style(t))
+                .on_press(Message::PositionResume(index)),
+            );
+        }
+        buttons = buttons.push(
+            button(text(start_over).size(13))
+                .padding(Padding::from([8, 12]))
+                .style(kiri::hud_ghost_style(t))
+                .on_press(Message::PositionDismiss),
+        );
+    }
+    container(body.push(buttons))
+        .width(Length::Fixed(440.0))
+        .padding(16)
+        .style(kiri::sheet_style(t))
+        .into()
+}
+
+/// Candidatos listados no cartão de retomada; o resto fica de fora da lista.
+const POSITION_CANDIDATES: usize = 5;
 
 /// Falha de gravação do diário: aviso na faixa do documento, memória intacta.
 fn recovery_failed_row(t: Tokens) -> Element<'static, Message> {
