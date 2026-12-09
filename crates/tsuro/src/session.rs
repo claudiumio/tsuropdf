@@ -7377,20 +7377,29 @@ fn nav_follow(ready: &Ready) -> Task<Message> {
     )
 }
 
+/// Âncora que um passo no histórico pede ao painel, quando há documento. Vale
+/// nos dois modos: página única e contínuo usam o mesmo `doc_scroll_id`, e o
+/// offset guardado está nas coordenadas do modo da entrada — o mesmo que
+/// `restore_entry` restaura junto com a rolagem. Sem isto, uma origem em
+/// página única nunca chegava ao scrollable e `doc_scroll_y` divergia dele.
+fn history_scroll_target(ready: &Ready) -> Option<scrollable::AbsoluteOffset> {
+    if ready.pages.total == 0 {
+        return None;
+    }
+    Some(scrollable::AbsoluteOffset {
+        x: ready.doc_scroll_x,
+        y: ready.doc_scroll_y,
+    })
+}
+
 /// Depois de um passo no histórico, rola o painel até a âncora restaurada: a
 /// entrada guarda a rolagem, e `nav_follow` levaria ao topo da página,
 /// apagando justamente o que o retorno devolveu.
 fn history_follow(ready: &Ready) -> Task<Message> {
-    if ready.view_mode != ViewMode::Continuous || ready.pages.total == 0 {
+    let Some(offset) = history_scroll_target(ready) else {
         return Task::none();
-    }
-    scrollable::scroll_to(
-        crate::view::doc_scroll_id(),
-        scrollable::AbsoluteOffset {
-            x: ready.doc_scroll_x,
-            y: ready.doc_scroll_y,
-        },
-    )
+    };
+    scrollable::scroll_to(crate::view::doc_scroll_id(), offset)
 }
 
 pub(crate) fn keyboard_message(
@@ -11538,6 +11547,50 @@ mod tests {
         assert!(!ready.can_history_back());
     }
 
+    /// O passo do histórico pede a âncora ao painel nos dois modos: página
+    /// única usa o mesmo `doc_scroll_id` do contínuo, então a rolagem
+    /// restaurada também chega lá.
+    #[test]
+    fn history_follow_requests_the_anchor_in_both_modes() {
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        ready.view_mode = ViewMode::Continuous;
+        ready.doc_scroll_x = 12.0;
+        ready.doc_scroll_y = 480.0;
+        let continuous = history_scroll_target(&ready).expect("o contínuo pede rolagem");
+        assert_eq!([continuous.x, continuous.y], [12.0, 480.0]);
+        ready.view_mode = ViewMode::Single;
+        ready.doc_scroll_x = 0.0;
+        ready.doc_scroll_y = 120.0;
+        let single = history_scroll_target(&ready).expect("página única também pede");
+        assert_eq!([single.x, single.y], [0.0, 120.0]);
+    }
+
+    /// Origem rolada em página única: o retorno devolve a âncora local da
+    /// folha e o pedido de rolagem sai nessa coordenada, não no topo.
+    #[test]
+    fn history_back_in_page_mode_requests_the_page_anchor() {
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        if ready.page_count() < 3 {
+            return;
+        }
+        ready.view_mode = ViewMode::Single;
+        ready.doc_scroll_y = 120.0;
+        ready.history.reset(ready.live_entry());
+        ready.navigate_to(PageNo::from_index(2));
+        // No destino o leitor rolou a folha: o Voltar tem de desfazer isso.
+        ready.doc_scroll_y = 300.0;
+        ready.history_go(false);
+        assert_eq!(ready.visible, PageNo::first());
+        assert_eq!(ready.view_mode, ViewMode::Single);
+        assert_eq!(ready.doc_scroll_y, 120.0);
+        let offset = history_scroll_target(&ready).expect("página única pede rolagem");
+        assert_eq!(offset.y, 120.0);
+    }
+
     /// Pilha vazia: o Voltar não erra, não avisa e não mexe na vista.
     #[test]
     fn empty_history_back_is_a_silent_noop() {
@@ -11772,11 +11825,12 @@ mod tests {
     /// faixa deixa de receber os dois widgets do segmento (fio + anotar); em
     /// 880 ainda recebe. Mutar o `if` da dobra para sempre verdadeiro quebra
     /// este teste.
-    /// A pílula transitória ocupa a faixa só enquanto existe: um salto a
-    /// acrescenta (fio + pílula) e o fim dos tiques a devolve ao lugar
+    /// A pílula transitória só ocupa a faixa quando cabe e enquanto existe:
+    /// ela tem orçamento de largura próprio (o do anotar mais a própria
+    /// pílula), um salto a acrescenta e o fim dos tiques a devolve ao lugar
     /// (F-NAV-01), sem sobrar espaço reservado.
     #[test]
-    fn back_hint_takes_a_slot_only_while_it_lives() {
+    fn back_hint_takes_a_slot_only_while_it_fits_and_lives() {
         let Some(mut ready) = sample_ready() else {
             return;
         };
@@ -11785,7 +11839,7 @@ mod tests {
         }
         let t = Tokens::for_theme(Theme::Dark, Lang::Pt);
         ready.viewport = Viewport {
-            width: 966.0,
+            width: 1040.0,
             height: 700.0,
         };
         let bare = crate::view::command_row_left(&ready, t).len();
@@ -11795,8 +11849,18 @@ mod tests {
         assert_eq!(
             crate::view::command_row_left(&ready, t).len(),
             bare + 2,
-            "fio + pílula Voltar"
+            "fio + pílula Voltar, no orçamento de largura dela"
         );
+        // Em 1024 (janela padrão) a pílula não caberia sem empurrar o cluster
+        // da direita: sem orçamento ela não entra, e o comando continua no
+        // atalho, no mouse e no ⋯.
+        ready.viewport.width = 1024.0;
+        assert_eq!(
+            crate::view::command_row_left(&ready, t).len(),
+            bare,
+            "1024: a pílula fica de fora, o resto da faixa não muda"
+        );
+        ready.viewport.width = 1040.0;
         for _ in 0..BACK_HINT_TICKS {
             ready.back_hint_tick();
         }

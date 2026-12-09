@@ -72,6 +72,18 @@ fn annot_row_visible(width: f32) -> bool {
     width >= ANNOT_ROW_MIN_WIDTH
 }
 
+/// Abaixo desta largura a pílula transitória Voltar não entra na faixa: em
+/// 880 o bloco esquerdo com anotar já ocupa ~864 px e a pílula mede ~155 px,
+/// então ela empurrava imprimir/páginas/escudo para fora da janela padrão de
+/// 1024 px enquanto aparecia (F-NAV-01). O número sai das métricas do rótulo
+/// ("Voltar à página 12": Inter Medium 13 px ~110 px + ícone 14 + vão 4 +
+/// padding 20), não de uma captura.
+const BACK_HINT_MIN_WIDTH: f32 = 1040.0;
+
+fn back_hint_visible(width: f32) -> bool {
+    width >= BACK_HINT_MIN_WIDTH
+}
+
 /// Largura que o grupo de ferramenta (issue #274) ocupa na faixa, em px
 /// lógicos, medida da plataforma corrente. A geometria sai do `Spec` do
 /// segmentado, a mesma fonte que o `view()` pinta, então a conta não pode
@@ -1291,9 +1303,14 @@ fn shield_toggle(ready: &Ready, t: Tokens) -> Element<'_, Message> {
 /// dobra sem renderizar a janela.
 pub(crate) fn command_row_left<'a>(ready: &'a Ready, t: Tokens) -> Vec<Element<'a, Message>> {
     let mut left = vec![pager_pill(ready, t), kiri::vsep(t), zoom_segment(ready, t)];
-    if let Some(pill) = back_hint_pill(ready, t) {
-        left.push(kiri::vsep(t));
-        left.push(pill);
+    // A pílula Voltar tem orçamento próprio de largura (o do anotar mais a
+    // própria pílula): abaixo dele ela não entra e o comando segue no
+    // atalho, no mouse e no ⋯.
+    if back_hint_visible(ready.viewport().width) {
+        if let Some(pill) = back_hint_pill(ready, t) {
+            left.push(kiri::vsep(t));
+            left.push(pill);
+        }
     }
     if annot_row_visible(ready.viewport().width) {
         // Grupo de ferramenta + segmento de anotar no mesmo bloco (issue
