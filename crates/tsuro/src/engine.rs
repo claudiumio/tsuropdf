@@ -81,8 +81,13 @@ struct Queue {
 }
 
 impl Shared {
-    fn send(&self, request: Request) {
+    /// Enfileira o pedido. Recusa quando a worker já morreu: sem isso o
+    /// pedido ficaria na fila e o chamador travaria esperando a resposta.
+    fn send(&self, request: Request) -> Result<(), EngineError> {
         let mut queue = self.lock();
+        if queue.closed {
+            return Err(EngineError(WORKER_GONE.into()));
+        }
         if request.is_background() {
             queue.background.push_back(request);
         } else {
@@ -90,6 +95,7 @@ impl Shared {
         }
         drop(queue);
         self.ready.notify_one();
+        Ok(())
     }
 
     /// Próximo pedido da worker: visível primeiro, segundo plano depois.
@@ -116,10 +122,15 @@ impl Shared {
     }
 }
 
-impl Drop for Shared {
+/// Fecha a fila quando a worker termina — inclusive por pânico, que é o caso
+/// em que antes o chamador ficava esperando resposta de uma thread morta. O
+/// `Shared` vive num `static`, então não é o `Drop` dele que roda aqui.
+struct CloseOnExit<'a>(&'a Shared);
+
+impl Drop for CloseOnExit<'_> {
     fn drop(&mut self) {
-        self.lock().closed = true;
-        self.ready.notify_one();
+        self.0.lock().closed = true;
+        self.0.ready.notify_all();
     }
 }
 
@@ -269,6 +280,9 @@ fn static_bytes(bytes: &Arc<[u8]>) -> &'static [u8] {
 /// Corpo da worker: a `Pdfium` do processo (static) e um `PdfDocument` por
 /// aba, identificado pelo `doc_id` que a worker mesma distribui.
 fn serve(shared: &Shared) {
+    // Fecha a fila ao sair, inclusive por pânico: quem chamar depois recebe
+    // `WORKER_GONE` em vez de esperar resposta para sempre.
+    let _close = CloseOnExit(shared);
     let mut documents: HashMap<u64, LiveDoc> = HashMap::new();
     let mut next_id = 1u64;
     while let Some(request) = shared.next() {
@@ -416,7 +430,7 @@ impl PdfiumEngine {
         make: impl FnOnce(mpsc::Sender<Result<T, EngineError>>) -> Request,
     ) -> Result<T, EngineError> {
         let (tx, rx) = mpsc::channel();
-        self.worker.send(make(tx));
+        self.worker.send(make(tx))?;
         rx.recv().map_err(|_| EngineError(WORKER_GONE.into()))?
     }
 
@@ -434,12 +448,14 @@ impl PdfiumEngine {
     /// aba: o arquivo é lido sob demanda e fechado em seguida.
     pub fn thumbnail(path: &Path, width: u32, aspect: f32) -> Result<Bitmap, EngineError> {
         let (reply, answer) = mpsc::channel();
-        worker().send(Request::Thumbnail {
-            path: path.to_path_buf(),
-            width,
-            aspect,
-            reply,
-        });
+        worker()
+            .send(Request::Thumbnail {
+                path: path.to_path_buf(),
+                width,
+                aspect,
+                reply,
+            })
+            .map_err(|_| EngineError(WORKER_GONE.into()))?;
         answer.recv().map_err(|_| EngineError(WORKER_GONE.into()))?
     }
 
@@ -488,7 +504,7 @@ impl PdfiumEngine {
     /// memória. Depois disto qualquer pedido deste motor falha — os clones
     /// (`Ready` é `Clone`) apontam para o mesmo `doc_id`.
     pub fn close(&self) {
-        self.worker.send(Request::Close {
+        let _ = self.worker.send(Request::Close {
             doc_id: self.doc_id,
         });
     }
@@ -501,7 +517,7 @@ impl PageEngine for PdfiumEngine {
     fn open(bytes: Arc<[u8]>) -> Result<Self, EngineError> {
         let worker = worker();
         let (reply, answer) = mpsc::channel();
-        worker.send(Request::Open { bytes, reply });
+        worker.send(Request::Open { bytes, reply })?;
         let (doc_id, page_count) = answer
             .recv()
             .map_err(|_| EngineError(WORKER_GONE.into()))??;
@@ -1280,6 +1296,23 @@ mod tests {
             let next = shared.next().expect("segundo plano");
             assert!(next.is_background());
         }
+    }
+
+    /// Worker que morre por pânico fecha a fila: o pedido seguinte é recusado
+    /// em vez de ficar na fila esperando uma resposta que nunca vem.
+    #[test]
+    fn send_refuses_after_the_worker_died() {
+        let shared = Arc::new(Shared::default());
+        let worker = shared.clone();
+        let handle = std::thread::spawn(move || {
+            let _close = CloseOnExit(&worker);
+            panic!("worker morre");
+        });
+        assert!(handle.join().is_err());
+        let err = shared
+            .send(Request::Close { doc_id: 1 })
+            .expect_err("fila fechada devia recusar");
+        assert_eq!(err.to_string(), WORKER_GONE);
     }
 
     /// Fixture de `scripts/generate_samples.py` (`public/samples/` é read-only:

@@ -2073,7 +2073,10 @@ impl Tabs {
         // Segundo passo: com dezenas de abas nem a página que cada uma mostra
         // cabe; elas soltam tudo e a próxima ativação re-renderiza.
         for index in victims {
-            self.docs[index].drop_all_surfaces();
+            total -= self.docs[index].drop_all_surfaces();
+            if total <= budget {
+                break;
+            }
         }
     }
 
@@ -7394,7 +7397,9 @@ fn pending_update(ready: PathBuf) -> update::Pending {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        update::Pending::Unsupported(ready)
+        // Aqui não há release instalável: nada a reabrir quando a janela fechar.
+        drop(ready);
+        update::Pending::Unsupported
     }
 }
 
@@ -16552,6 +16557,45 @@ mod tests {
             assert_eq!(ready.cached_bytes(), 0, "aba {index} ainda segura página");
         }
         assert!(super::bench::cache_bytes(&tabs) < total);
+    }
+
+    /// Primeiro passo do teto: com o orçamento um byte abaixo do total, só a
+    /// aba mais distante cede, e só o que não está mostrando.
+    #[test]
+    fn tabs_budget_drops_the_farthest_tab_first() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../public/samples/guia-folio.pdf");
+        let Some(mut tabs) = super::bench::tabs_with_pages(&path, 4, 3, 1.0) else {
+            return;
+        };
+        if tabs.docs().len() < 4 {
+            return;
+        }
+        let active = tabs.active_index();
+        let farthest = 0usize;
+        let near = active - 1;
+        let total = super::bench::cache_bytes(&tabs);
+        let active_bytes = tabs.active().cached_bytes();
+        let near_bytes = tabs.docs()[near].cached_bytes();
+        let shown = tabs.docs()[farthest]
+            .surfaces
+            .page_bytes(tabs.docs()[farthest].visible.index());
+        assert!(
+            tabs.docs()[farthest].cached_bytes() > shown,
+            "a mais distante devia guardar mais que a página que mostra"
+        );
+        tabs.enforce_surface_budget_with(total - 1);
+        assert_eq!(
+            tabs.docs()[farthest].cached_bytes(),
+            shown,
+            "a mais distante devia guardar só a página que mostra"
+        );
+        assert_eq!(
+            tabs.docs()[near].cached_bytes(),
+            near_bytes,
+            "a vizinha da ativa cedeu sem precisar"
+        );
+        assert_eq!(tabs.active().cached_bytes(), active_bytes, "a ativa cedeu");
     }
 
     #[test]

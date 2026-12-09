@@ -345,9 +345,13 @@ fn rss_mib() -> String {
     }
 }
 
-/// Latência do render que o usuário espera com a worker já ocupada. A fila é
-/// FIFO e sem prioridade: o visível entra atrás de tudo o que estiver lá, e um
-/// render de 1× ou de 8× custa o mesmo na frente dele.
+/// Latência do render que o usuário espera com a worker já ocupada.
+///
+/// O lote aqui é sintético: hoje a sessão pede um render por vez
+/// (`render_inflight`) e uma miniatura por vez, então a fila real tem
+/// profundidade ~1. O que a medida isola é a fila em si — o render visível
+/// atrás de trabalho de segundo plano —, e é por isso que a carga entra por
+/// `render_background`: é a classe que a prévia e a miniatura usam.
 fn bench_priority_latency(name: &str, engine: &PdfiumEngine) {
     let visible = Scale::from_factor(2.0);
     let page = PageNo::first();
