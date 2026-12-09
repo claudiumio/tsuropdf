@@ -3077,6 +3077,11 @@ impl SurfaceCache {
             .unwrap_or(0)
     }
 
+    /// Bytes RGBA de tudo o que esta aba segura.
+    fn bytes(&self) -> usize {
+        self.pages.values().map(CachedSurface::byte_size).sum()
+    }
+
     fn enforce_neighbor_budget(&mut self, visible: u32, budget: usize) {
         while self.neighbor_bytes(visible) > budget {
             let victim = self
@@ -3130,6 +3135,11 @@ impl ThumbCache {
     fn retain_pages(&mut self, keep: &HashSet<u32>) {
         self.entries.retain(|(page, _), _| keep.contains(page));
         self.enforce_budget(THUMB_CACHE_BUDGET);
+    }
+
+    /// Bytes RGBA de tudo o que esta aba segura.
+    fn bytes(&self) -> usize {
+        self.entries.values().map(|(_, s)| s.byte_size()).sum()
     }
 
     /// LRU com teto em MB: estoura o orçamento, sai a entrada mais antiga
@@ -7328,9 +7338,13 @@ fn pending_update(ready: PathBuf) -> update::Pending {
     {
         update::Pending::Installer(ready)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
         update::Pending::Bundle(ready)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        update::Pending::Unsupported(ready)
     }
 }
 
@@ -8191,6 +8205,11 @@ impl Ready {
         let start = self.page_at_offset(lo).index().saturating_sub(2);
         let end = (self.page_at_offset(hi).index() + 3).min(self.pages.total);
         (start, end)
+    }
+
+    /// Bytes RGBA que esta aba segura nos dois caches de superfície.
+    fn cached_bytes(&self) -> usize {
+        self.surfaces.bytes() + self.thumbs.bytes()
     }
 
     /// Páginas retidas no cache: janela do contínuo ou `visible ± 1`.
@@ -9725,6 +9744,55 @@ impl EmptyState {
 
     pub fn parent(&self) -> Option<Option<PathBuf>> {
         self.cwd.as_ref().map(|cwd| parent_of(cwd, self.lang))
+    }
+}
+
+/// Ponte da bancada de desempenho (`perf_bench.rs`) para o estado real: abas e
+/// caches são privados deste módulo, e medir memória numa cópia do caminho
+/// mediria a cópia.
+#[cfg(test)]
+pub(crate) mod bench {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use crate::page::{PageEngine, PageNo, Scale};
+
+    use super::{Document, OpenSource, Tabs};
+
+    /// `docs` abas abertas do mesmo arquivo, cada uma com `pages` superfícies
+    /// presas no cache — o estado de abas em segundo plano já lidas.
+    pub(crate) fn tabs_with_pages(
+        path: &Path,
+        docs: usize,
+        pages: u32,
+        factor: f32,
+    ) -> Option<Tabs> {
+        let bytes: Arc<[u8]> = std::fs::read(path).ok()?.into();
+        let scale = Scale::from_factor(factor);
+        let mut tabs: Option<Tabs> = None;
+        for _ in 0..docs {
+            let mut ready =
+                Document::from_bytes(OpenSource::Path(path.to_path_buf()), bytes.clone()).ok()?;
+            for index in 0..pages.min(ready.page_count()) {
+                let page = PageNo::from_index(index);
+                if let Ok(surface) = ready.engine.render(page, scale, 0) {
+                    ready.cache_surface(page, scale, 0, surface);
+                }
+            }
+            tabs = Some(match tabs {
+                None => Tabs::single(ready),
+                Some(mut tabs) => {
+                    tabs.push(ready);
+                    tabs
+                }
+            });
+        }
+        tabs
+    }
+
+    /// Bytes RGBA segurados pelos dois caches de superfície de todas as abas.
+    pub(crate) fn cache_bytes(tabs: &Tabs) -> usize {
+        tabs.docs().iter().map(|doc| doc.cached_bytes()).sum()
     }
 }
 

@@ -576,6 +576,10 @@ pub(crate) enum Pending {
     Bundle(PathBuf),
     #[cfg(target_os = "windows")]
     Installer(PathBuf),
+    /// Fora de macOS/Windows não há release instalável (`install_release`
+    /// recusa com `Unsupported`); a variante existe para a árvore compilar.
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    Unsupported(PathBuf),
 }
 
 /// App instalado que reabre quando esta janela fechar (Reiniciar).
@@ -601,6 +605,8 @@ pub(crate) fn relaunch_if_armed() {
         Pending::Bundle(bundle) => relaunch_bundle(&bundle),
         #[cfg(target_os = "windows")]
         Pending::Installer(installer) => spawn_install_helper(installer),
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        Pending::Unsupported(_) => {}
     }
 }
 
