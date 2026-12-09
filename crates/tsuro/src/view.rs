@@ -1291,6 +1291,10 @@ fn shield_toggle(ready: &Ready, t: Tokens) -> Element<'_, Message> {
 /// dobra sem renderizar a janela.
 pub(crate) fn command_row_left<'a>(ready: &'a Ready, t: Tokens) -> Vec<Element<'a, Message>> {
     let mut left = vec![pager_pill(ready, t), kiri::vsep(t), zoom_segment(ready, t)];
+    if let Some(pill) = back_hint_pill(ready, t) {
+        left.push(kiri::vsep(t));
+        left.push(pill);
+    }
     if annot_row_visible(ready.viewport().width) {
         // Grupo de ferramenta + segmento de anotar no mesmo bloco (issue
         // #274): os dois escoam juntos abaixo de 880. Fio entre eles para
@@ -1301,6 +1305,42 @@ pub(crate) fn command_row_left<'a>(ready: &'a Ready, t: Tokens) -> Vec<Element<'
         left.push(annot_segment(ready, t));
     }
     left
+}
+
+/// Ação transitória Voltar depois de um salto (F-NAV-01): nomeia a página de
+/// origem e some sozinha. Clique e cursor não pegam foco; o mesmo comando está
+/// no atalho, no ⋯ e nos botões voltar/avançar do mouse.
+fn back_hint_pill<'a>(ready: &Ready, t: Tokens) -> Option<Element<'a, Message>> {
+    let hint = ready.back_hint?;
+    let body = kiri::text_style(kiri::TextKind::Body, false);
+    let label = match t.lang {
+        Lang::Pt => format!("Voltar à página {}", hint.origin),
+        Lang::En => format!("Back to page {}", hint.origin),
+    };
+    let icon: Element<'a, Message> = kiri::ori_icon("chevron-left", 14.0, t.accent);
+    let pill = row![
+        icon,
+        text(label)
+            .size(body.size)
+            .line_height(body.line_height)
+            .font(crate::font::inter(font::Weight::Medium))
+            .color(t.ink),
+    ]
+    .spacing(4)
+    .align_y(Alignment::Center);
+    Some(
+        mouse_area(
+            container(pill)
+                .height(Length::Fixed(28.0))
+                .align_y(Alignment::Center)
+                .padding(Padding::from([0, 10]))
+                .style(kiri::pill_style(t)),
+        )
+        .on_press(Message::HistoryBack)
+        .on_enter(Message::BackHintHover(true))
+        .on_exit(Message::BackHintHover(false))
+        .into(),
+    )
 }
 
 fn command_row(ready: &Ready, t: Tokens) -> Element<'_, Message> {
