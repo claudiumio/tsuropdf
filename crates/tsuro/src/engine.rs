@@ -5,6 +5,7 @@ use std::sync::{mpsc, Arc, Condvar, LazyLock, Mutex};
 use pdfium_render::prelude::*;
 use unicode_normalization::UnicodeNormalization;
 
+use crate::labels::PageLabels;
 use crate::page::{
     Bitmap, EngineError, Glyph, MediaBox, Outline, OutlineItem, PageEngine, PageNo, PageSurface,
     PixelRect, Quad, Scale, TextLayer,
@@ -189,6 +190,12 @@ enum Request {
         doc_id: u64,
         reply: mpsc::Sender<Result<Option<Outline>, EngineError>>,
     },
+    /// Rótulos de página (`/PageLabels`) por página. Metadado puro: não
+    /// carrega texto, não renderiza e nunca altera o documento.
+    Labels {
+        doc_id: u64,
+        reply: mpsc::Sender<Result<PageLabels, EngineError>>,
+    },
     /// Grava as marcações numa carga nova dos bytes originais e devolve
     /// essa cópia. O `PdfDocument` aberto da aba não muda.
     SaveCopy {
@@ -214,6 +221,8 @@ impl Request {
         match self {
             Request::Thumbnail { .. } => true,
             Request::Render { background, .. } => *background,
+            // Rótulos são enfeite de navegação: saem depois da página na tela.
+            Request::Labels { .. } => true,
             _ => false,
         }
     }
@@ -369,6 +378,9 @@ fn serve(shared: &Shared) {
             Request::Outline { doc_id, reply } => {
                 let _ = reply.send(with_doc(&documents, doc_id, outline_from_doc));
             }
+            Request::Labels { doc_id, reply } => {
+                let _ = reply.send(with_doc(&documents, doc_id, |doc| Ok(labels_from_doc(doc))));
+            }
             Request::SaveCopy {
                 doc_id,
                 annotations,
@@ -478,6 +490,15 @@ impl PdfiumEngine {
     /// não altera o estado interno do Pdfium.
     pub fn outline(&self) -> Result<Option<Outline>, EngineError> {
         self.call(|reply| Request::Outline {
+            doc_id: self.doc_id,
+            reply,
+        })
+    }
+
+    /// Lê os rótulos de página (`/PageLabels`). Página sem rótulo fica `None`;
+    /// falha de leitura vira um catálogo vazio, nunca erro de abertura.
+    pub fn labels(&self) -> Result<PageLabels, EngineError> {
+        self.call(|reply| Request::Labels {
             doc_id: self.doc_id,
             reply,
         })
@@ -640,6 +661,24 @@ fn media_of(page: &PdfPage<'_>) -> MediaBox {
         width: page.width().value,
         height: page.height().value,
     }
+}
+
+/// Rótulos de página do documento, na ordem física. Página sem `/PageLabels`
+/// ou que o Pdfium não conseguiu carregar fica `None`: a leitura e a posição
+/// física continuam intactas.
+fn labels_from_doc(document: &PdfDocument<'_>) -> PageLabels {
+    let total = document.pages().len() as u32;
+    PageLabels::from_labels(
+        (0..total)
+            .map(|index| {
+                document
+                    .pages()
+                    .get(index as i32)
+                    .ok()
+                    .and_then(|page| page.label().map(str::to_owned))
+            })
+            .collect(),
+    )
 }
 
 /// Percorre recursivamente a árvore de bookmarks do Pdfium e produz
@@ -1497,6 +1536,108 @@ mod tests {
             pdf.stream(content_id, &content.finish());
         }
         Arc::from(pdf.finish())
+    }
+
+    /// PDF gerado no teste com `/PageLabels`: cada seção é
+    /// `(primeira página, prefixo, estilo)` — estilo `None` escreve só o
+    /// prefixo literal, o que produz rótulos repetidos.
+    fn synthetic_labeled_pdf(pages: usize, sections: &[(i32, &str, Option<&str>)]) -> Arc<[u8]> {
+        use pdf_writer::writers::PageLabel;
+        use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, TextStr};
+        let mut pdf = Pdf::new();
+        let catalog = Ref::new(1);
+        let tree = Ref::new(2);
+        let ids: Vec<(Ref, Ref)> = (0..pages as i32)
+            .map(|i| (Ref::new(3 + 2 * i), Ref::new(4 + 2 * i)))
+            .collect();
+        {
+            let mut catalog = pdf.catalog(catalog);
+            catalog.pages(tree);
+            if !sections.is_empty() {
+                let base = 3 + 2 * pages as i32;
+                let mut labels = catalog.page_labels();
+                let mut nums = labels.nums();
+                for (section, (start, _, _)) in sections.iter().enumerate() {
+                    nums.insert(*start, Ref::new(base + section as i32));
+                }
+            }
+        }
+        pdf.pages(tree)
+            .kids(ids.iter().map(|(page, _)| *page))
+            .count(pages as i32);
+        for &(page_id, content_id) in &ids {
+            let mut page = pdf.page(page_id);
+            page.media_box(Rect::new(0.0, 0.0, 200.0, 200.0))
+                .parent(tree)
+                .contents(content_id);
+            page.finish();
+            let mut content = Content::new();
+            content.set_fill_rgb(1.0, 1.0, 1.0);
+            content.rect(0.0, 0.0, 200.0, 200.0);
+            content.fill_nonzero();
+            pdf.stream(content_id, &content.finish());
+        }
+        for (section, (_, prefix, style)) in sections.iter().enumerate() {
+            let base = 3 + 2 * pages as i32;
+            let mut label = pdf
+                .indirect(Ref::new(base + section as i32))
+                .start::<PageLabel>();
+            label.prefix(TextStr(prefix));
+            if let Some(style) = style {
+                label.pair(Name(b"S"), Name(style.as_bytes()));
+            }
+        }
+        Arc::from(pdf.finish())
+    }
+
+    #[test]
+    fn page_labels_come_from_the_document_number_tree() {
+        let labeled = synthetic_labeled_pdf(4, &[(0, "", Some("r")), (2, "capa ", None)]);
+        let Ok(engine) = PdfiumEngine::open(labeled) else {
+            return; // sem Pdfium ao lado do binário de teste
+        };
+        let labels = engine.labels().expect("rótulos");
+        assert_eq!(labels.label(PageNo::first()), Some("i"));
+        assert_eq!(labels.label(PageNo::from_index(1)), Some("ii"));
+        // Seção só de prefixo: o texto vem literal (espaço das pontas fora).
+        assert_eq!(labels.label(PageNo::from_index(2)), Some("capa"));
+        assert_eq!(labels.titled(PageNo::from_index(1)), "ii · 2");
+    }
+
+    #[test]
+    fn repeated_labels_and_absent_labels_both_read_cleanly() {
+        let repeated = synthetic_labeled_pdf(4, &[(0, "", Some("r")), (2, "", Some("r"))]);
+        let Ok(engine) = PdfiumEngine::open(repeated) else {
+            return;
+        };
+        let labels = engine.labels().expect("rótulos");
+        assert_eq!(
+            labels.find("i", 4),
+            crate::labels::PageQuery::Ambiguous {
+                physical: None,
+                labels: vec![PageNo::first(), PageNo::from_index(2)],
+            }
+        );
+
+        // Sem `/PageLabels` a extração é vazia e nada muda na leitura.
+        let Ok(plain) = PdfiumEngine::open(synthetic_pdf(&[(200.0, 200.0, 0)])) else {
+            return;
+        };
+        let labels = plain.labels().expect("rótulos");
+        assert!(!labels.has_any());
+        assert_eq!(labels.display(PageNo::first()), "1");
+    }
+
+    #[test]
+    fn control_character_label_is_ignored_not_shown() {
+        let bytes = synthetic_labeled_pdf(2, &[(0, "\u{1}", None)]);
+        let Ok(engine) = PdfiumEngine::open(bytes) else {
+            return;
+        };
+        let labels = engine.labels().expect("rótulos");
+        assert_eq!(labels.label(PageNo::first()), None);
+        assert_eq!(labels.display(PageNo::first()), "1");
+        assert!(!labels.has_any());
     }
 
     #[test]

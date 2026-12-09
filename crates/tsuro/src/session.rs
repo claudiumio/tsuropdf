@@ -20,6 +20,7 @@ use crate::engine::PdfiumEngine;
 use crate::i18n::Lang;
 use crate::kiri::Theme;
 use crate::kiri::Tokens;
+use crate::labels::{PageLabels, PageQuery};
 use crate::page::{
     Bitmap, EngineError, Glyph, MediaBox, Outline, OutlineItem, PageEngine, PageNo, PageSurface,
     PixelRect, Quad, Scale, TextLayer, Viewport,
@@ -236,6 +237,7 @@ fn export_annotations(
     source: &std::path::Path,
     annotations: &[Annotation],
     text: &[Option<TextLayer>],
+    labels: &PageLabels,
     lang: Lang,
     dest: Option<PathBuf>,
 ) -> Option<String> {
@@ -249,7 +251,7 @@ fn export_annotations(
             .into(),
         );
     }
-    let md = annotations_markdown(&doc_file_name(source), annotations, text)?;
+    let md = annotations_markdown(&doc_file_name(source), annotations, text, labels)?;
     Some(match std::fs::write(&dest, md + "\n") {
         Ok(()) => format!(
             "{} {}",
@@ -581,6 +583,7 @@ fn annotations_markdown(
     doc_name: &str,
     annotations: &[Annotation],
     text: &[Option<TextLayer>],
+    labels: &PageLabels,
 ) -> Option<String> {
     if annotations.is_empty() {
         return None;
@@ -627,12 +630,18 @@ fn annotations_markdown(
         }
         let note = note_lines.join("  \n  ");
         let n = annot.page.index() + 1;
+        // Com rótulo no PDF os dois aparecem: o rótulo original para o leitor
+        // reconhecer a página, a posição física para desambiguar repetidos.
+        let page = match labels.label(annot.page) {
+            Some(label) => format!("p.{n} ({})", md_escape(label)),
+            None => format!("p.{n}"),
+        };
         lines.push(match annot.kind {
-            AnnotKind::Note if !note.is_empty() => format!("- p.{n} — {quote} — Nota: \"{note}\""),
-            AnnotKind::Note => format!("- p.{n} — {quote} _(nota)_"),
-            AnnotKind::Highlight => format!("- p.{n} — {quote} _(destaque)_"),
-            AnnotKind::Underline => format!("- p.{n} — {quote} _(sublinhado)_"),
-            AnnotKind::Strikeout => format!("- p.{n} — {quote} _(riscado)_"),
+            AnnotKind::Note if !note.is_empty() => format!("- {page} — {quote} — Nota: \"{note}\""),
+            AnnotKind::Note => format!("- {page} — {quote} _(nota)_"),
+            AnnotKind::Highlight => format!("- {page} — {quote} _(destaque)_"),
+            AnnotKind::Underline => format!("- {page} — {quote} _(sublinhado)_"),
+            AnnotKind::Strikeout => format!("- {page} — {quote} _(riscado)_"),
         });
     }
     Some(lines.join("\n"))
@@ -2632,6 +2641,12 @@ pub struct Ready {
     outline_cursor: Option<Vec<usize>>,
     /// Evita disparar mais de um task de carregamento de outline por documento.
     outline_load_issued: bool,
+    /// Rótulos de página do PDF (`/PageLabels`), separados da posição física
+    /// (F-NAV-02). Vazio até a extração — e para sempre num PDF sem rótulos.
+    pub labels: PageLabels,
+    /// Rótulos já pedidos (uma vez por documento). A extração sai depois da
+    /// primeira página na tela: nada de atrasar a leitura por enfeite.
+    labels_issued: bool,
     /// Catálogo de caixas já pedido (uma vez). O contínuo não espera `PageData`
     /// para saber a altura de cada página.
     media_boxes_issued: bool,
@@ -3473,6 +3488,13 @@ pub enum Message {
     OutlineLoaded {
         doc_gen: u64,
         outline: Option<Outline>,
+    },
+    /// Resultado da extração de rótulos de página (`/PageLabels`). Vazio =
+    /// PDF sem rótulos ou extração que falhou: a leitura segue na posição
+    /// física, sem erro na tela.
+    LabelsLoaded {
+        doc_gen: u64,
+        labels: PageLabels,
     },
     /// Clique em um item do sumário: navega (com clamp) para a página do item.
     OutlineJump(PageNo),
@@ -4486,6 +4508,7 @@ impl Session {
                             &doc_file_name(ready.source.path()),
                             &ready.annotations,
                             &ready.pages.text,
+                            &ready.labels,
                         ) {
                             ready.save_status = Some(
                                 ready
@@ -4515,6 +4538,7 @@ impl Session {
                             ready.source.path(),
                             &ready.annotations,
                             &ready.pages.text,
+                            &ready.labels,
                             ready.lang,
                             dest,
                         ) {
@@ -4865,6 +4889,14 @@ impl Session {
                 }
                 // O outline destrava o gate em schedule_work: sem reagendar,
                 // nada mais é despachado e a folha trava em "Renderizando…".
+                self.schedule_work()
+            }
+            Message::LabelsLoaded { doc_gen, labels } => {
+                if let Session::Ready(tabs) = self {
+                    if let Some(ready) = tabs.by_gen(doc_gen) {
+                        ready.labels = labels;
+                    }
+                }
                 self.schedule_work()
             }
             Message::SetPanelTab(tab) => {
@@ -6848,6 +6880,13 @@ impl Session {
             let doc_gen = ready.open_gen;
             return media_boxes_task(ready.engine.clone(), doc_gen);
         }
+        // Rótulos depois da caixa de todas as páginas: o contínuo precisa da
+        // altura para desenhar; o rótulo só muda texto.
+        if !ready.labels_issued {
+            ready.labels_issued = true;
+            let doc_gen = ready.open_gen;
+            return labels_task(ready.engine.clone(), doc_gen);
+        }
         // Texto da página na tela (seleção, busca) antes do prefetch.
         if ready.wants_page_data(ready.visible) {
             let page = ready.visible;
@@ -7052,6 +7091,7 @@ fn the_app_sent_it(message: &Message) -> bool {
             | Message::Rendered { .. }
             | Message::Checkpointed { .. }
             | Message::OutlineLoaded { .. }
+            | Message::LabelsLoaded { .. }
             | Message::RecentsReady(_)
             | Message::ListingReady { .. }
             | Message::ThumbReady { .. }
@@ -7164,6 +7204,22 @@ fn outline_task(engine: PdfiumEngine, doc_gen: u64) -> Task<Message> {
                 .flatten()
         },
         move |outline| Message::OutlineLoaded { doc_gen, outline },
+    )
+}
+
+/// Lê os rótulos de página (`/PageLabels`) em background, depois da primeira
+/// página na tela. Extração vazia (PDF sem rótulos, falha de leitura) só
+/// mantém a posição física: nunca vira erro de abertura.
+fn labels_task(engine: PdfiumEngine, doc_gen: u64) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || engine.labels())
+                .await
+                .ok()
+                .and_then(|result| result.ok())
+                .unwrap_or_default()
+        },
+        move |labels| Message::LabelsLoaded { doc_gen, labels },
     )
 }
 
@@ -7963,6 +8019,17 @@ impl Ready {
 
     pub fn page_input(&self) -> &str {
         &self.page_input
+    }
+
+    /// Rótulo original do PDF para a página (`/PageLabels`), quando existe.
+    pub fn page_label(&self, page: PageNo) -> Option<&str> {
+        self.labels.label(page)
+    }
+
+    /// Rótulo e posição física juntos (`iv · 4`): onde os dois precisam
+    /// aparecer sem ambiguidade.
+    pub fn page_title(&self, page: PageNo) -> String {
+        self.labels.titled(page)
     }
 
     pub(crate) fn surface(&self, page: PageNo, scale: Scale) -> Option<&CachedSurface> {
@@ -9341,28 +9408,59 @@ impl Ready {
     }
 
     fn submit_page_input(&mut self) {
-        let draft = self.page_input.trim();
-        if draft.is_empty() {
+        let draft = self.page_input.trim().to_string();
+        if draft.is_empty() || self.pages.total == 0 {
             self.sync_page_input();
             return;
         }
-        match draft.parse::<u32>() {
-            Ok(0) => {
-                if self.pages.total == 0 {
-                    self.sync_page_input();
-                    return;
-                }
-                self.navigate_to(PageNo::first());
+        match self.labels.find(&draft, self.pages.total) {
+            PageQuery::Page(page) => self.navigate_to(page),
+            // Salto ambíguo não acontece: as duas leituras aparecem na linha
+            // de status e o campo volta para a página atual.
+            PageQuery::Ambiguous { physical, labels } => {
+                self.save_status = Some(self.ambiguous_status(&draft, physical, &labels));
+                self.sync_page_input();
             }
-            Ok(one_based) if one_based >= 1 => {
-                if self.pages.total == 0 {
-                    self.sync_page_input();
-                    return;
+            PageQuery::NotFound => {
+                if self.labels.has_any() {
+                    self.save_status = Some(format!(
+                        "{} «{draft}»",
+                        self.lang.pick("Página não encontrada:", "Page not found:")
+                    ));
                 }
-                let idx = (one_based - 1).min(self.pages.total - 1);
-                self.navigate_to(PageNo::from_index(idx));
+                self.sync_page_input();
             }
-            _ => self.sync_page_input(),
+        }
+    }
+
+    /// Explica uma consulta ambígua sem saltar (F-NAV-02): número que também é
+    /// rótulo, ou rótulo repetido, sempre com as posições físicas em base 1.
+    fn ambiguous_status(&self, query: &str, physical: Option<PageNo>, labels: &[PageNo]) -> String {
+        let positions: Vec<String> = labels.iter().map(|p| (p.index() + 1).to_string()).collect();
+        let first = positions.first().map(String::as_str).unwrap_or("1");
+        match (self.lang, physical) {
+            (Lang::Pt, Some(page)) if labels.len() == 1 => format!(
+                "«{query}» é a página {} e também o rótulo da página {}. Digite p{} para a posição física ou l{query} para o rótulo.",
+                page.index() + 1,
+                labels[0].index() + 1,
+                page.index() + 1,
+            ),
+            (Lang::En, Some(page)) if labels.len() == 1 => format!(
+                "“{query}” is page {} and also the label of page {}. Type p{} for the physical position or l{query} for the label.",
+                page.index() + 1,
+                labels[0].index() + 1,
+                page.index() + 1,
+            ),
+            (Lang::Pt, _) => format!(
+                "O rótulo «{query}» aparece em {} páginas: {}. Digite p{first} para ir à posição física.",
+                labels.len(),
+                positions.join(", "),
+            ),
+            (Lang::En, _) => format!(
+                "The label “{query}” sits on {} pages: {}. Type p{first} to go to a physical position.",
+                labels.len(),
+                positions.join(", "),
+            ),
         }
     }
 
@@ -9816,6 +9914,8 @@ impl Document {
             outline_collapsed: HashSet::new(),
             outline_cursor: None,
             outline_load_issued: false,
+            labels: PageLabels::default(),
+            labels_issued: false,
             media_boxes_issued: false,
             pages_scroll_y: 0.0,
             doc_scroll_x: 0.0,
@@ -13088,7 +13188,7 @@ mod tests {
             fake_annot(2, 0, 16, 23, AnnotKind::Strikeout, ""),
             fake_annot(3, 0, 0, 8, AnnotKind::Highlight, ""),
         ];
-        let md = annotations_markdown("guia.pdf", &annots, &text).unwrap();
+        let md = annotations_markdown("guia.pdf", &annots, &text, &PageLabels::default()).unwrap();
         assert_eq!(
             md,
             "## Destaques — guia.pdf\n\
@@ -13103,8 +13203,25 @@ mod tests {
     fn copy_annotations_collapses_whitespace_to_one_line() {
         let text = vec![fake_layer(0, "primeiro\n   trecho")];
         let annots = vec![fake_annot(1, 0, 0, 18, AnnotKind::Highlight, "")];
-        let md = annotations_markdown("doc.pdf", &annots, &text).unwrap();
+        let md = annotations_markdown("doc.pdf", &annots, &text, &PageLabels::default()).unwrap();
         assert!(md.ends_with("- p.1 — \"primeiro trecho\" _(destaque)_"));
+    }
+
+    #[test]
+    fn markdown_keeps_original_label_and_physical_position() {
+        let text = vec![fake_layer(0, "trecho"), fake_layer(1, "outra")];
+        let annots = vec![
+            fake_annot(1, 0, 0, 6, AnnotKind::Highlight, ""),
+            fake_annot(2, 1, 0, 5, AnnotKind::Note, "nota"),
+        ];
+        let labels = PageLabels::from_labels(vec![Some("capa".into()), Some("i*i".into()), None]);
+        assert_eq!(
+            annotations_markdown("doc.pdf", &annots, &text, &labels).unwrap(),
+            "## Destaques — doc.pdf\n\
+             \n\
+             - p.1 (capa) — \"trecho\" _(destaque)_\n\
+             - p.2 (i\\*i) — \"outra\" — Nota: \"nota\""
+        );
     }
 
     #[test]
@@ -13116,7 +13233,7 @@ mod tests {
             // a forma existe caso uma nota sem texto apareça.
             fake_annot(2, 0, 7, 13, AnnotKind::Note, ""),
         ];
-        let md = annotations_markdown("doc.pdf", &annots, &text).unwrap();
+        let md = annotations_markdown("doc.pdf", &annots, &text, &PageLabels::default()).unwrap();
         assert_eq!(
             md,
             "## Destaques — doc.pdf\n\
@@ -13129,7 +13246,7 @@ mod tests {
     #[test]
     fn markdown_reports_unavailable_excerpts_instead_of_dropping_them() {
         let text = vec![fake_layer(0, "trecho")];
-        assert!(annotations_markdown("doc.pdf", &[], &text).is_none());
+        assert!(annotations_markdown("doc.pdf", &[], &text, &PageLabels::default()).is_none());
         let annots = vec![
             fake_annot(1, 0, 0, 0, AnnotKind::Highlight, ""),
             fake_annot(2, 0, 50, 60, AnnotKind::Underline, ""),
@@ -13137,7 +13254,7 @@ mod tests {
             fake_annot(4, 1, 0, 6, AnnotKind::Strikeout, ""),
         ];
         assert_eq!(
-            annotations_markdown("doc.pdf", &annots, &text).unwrap(),
+            annotations_markdown("doc.pdf", &annots, &text, &PageLabels::default()).unwrap(),
             "## Destaques — doc.pdf\n\
              \n\
              - p.1 — _(trecho indisponível)_ _(destaque)_\n\
@@ -13161,7 +13278,7 @@ mod tests {
             "Revisar ação\n\n\n- item_a\n===\n2. depois #fim\n  `código`  \n\n",
         )];
         assert_eq!(
-            annotations_markdown("relatório_final\n.pdf", &annots, &text).unwrap(),
+            annotations_markdown("relatório_final\n.pdf", &annots, &text, &PageLabels::default()).unwrap(),
             "## Destaques — relatório\\_final .pdf\n\
              \n\
              - p.1 — \"função \\*crítica\\* \\[ver\\] \\<b\\> \\& cia\" — Nota: \"Revisar ação  \n    \n  \
@@ -13189,9 +13306,23 @@ mod tests {
         let text = vec![fake_layer(0, "ola mundo")];
         let annots = vec![fake_annot(1, 0, 0, 3, AnnotKind::Note, "linha 1\nlinha 2")];
 
-        let status = export_annotations(&source, &annots, &text, Lang::Pt, Some(dest.clone()));
+        let status = export_annotations(
+            &source,
+            &annots,
+            &text,
+            &PageLabels::default(),
+            Lang::Pt,
+            Some(dest.clone()),
+        );
         let written = std::fs::read_to_string(&dest).unwrap();
-        let status_en = export_annotations(&source, &annots, &text, Lang::En, Some(dest));
+        let status_en = export_annotations(
+            &source,
+            &annots,
+            &text,
+            &PageLabels::default(),
+            Lang::En,
+            Some(dest),
+        );
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(
@@ -13209,7 +13340,14 @@ mod tests {
     fn export_cancel_writes_nothing_and_says_nothing() {
         let dir = export_tmp("cancel");
         let annots = vec![fake_annot(1, 0, 0, 3, AnnotKind::Highlight, "")];
-        let status = export_annotations(&dir.join("guia.pdf"), &annots, &[], Lang::Pt, None);
+        let status = export_annotations(
+            &dir.join("guia.pdf"),
+            &annots,
+            &[],
+            &PageLabels::default(),
+            Lang::Pt,
+            None,
+        );
         let entries = std::fs::read_dir(&dir).unwrap().count();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(status, None);
@@ -13223,11 +13361,25 @@ mod tests {
         std::fs::write(&source, b"%PDF-1.4 original").unwrap();
         let annots = vec![fake_annot(1, 0, 0, 3, AnnotKind::Highlight, "")];
 
-        let refused = export_annotations(&source, &annots, &[], Lang::Pt, Some(source.clone()));
+        let refused = export_annotations(
+            &source,
+            &annots,
+            &[],
+            &PageLabels::default(),
+            Lang::Pt,
+            Some(source.clone()),
+        );
         let pdf_after = std::fs::read(&source).unwrap();
 
         let missing = dir.join("nao-existe").join("notas.md");
-        let failed = export_annotations(&source, &annots, &[], Lang::Pt, Some(missing.clone()));
+        let failed = export_annotations(
+            &source,
+            &annots,
+            &[],
+            &PageLabels::default(),
+            Lang::Pt,
+            Some(missing.clone()),
+        );
         let missing_exists = missing.exists();
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -16324,6 +16476,108 @@ mod tests {
 
         ready.navigate_to(PageNo::from_index(0));
         assert_eq!(ready.page_input(), "1");
+    }
+
+    /// Rótulos montados à mão sobre um documento real de 16 páginas (o guia
+    /// tem duas): a extração do Pdfium tem teste próprio no `engine`.
+    fn labeled_ready(entries: &[Option<&str>]) -> Option<Ready> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../public/samples/sumario-folio.pdf");
+        let bytes = std::fs::read(&path).ok()?;
+        let mut ready =
+            Document::from_bytes(OpenSource::Path(path), Arc::<[u8]>::from(bytes)).ok()?;
+        let labels = entries
+            .iter()
+            .take(ready.page_count() as usize)
+            .map(|entry| entry.map(str::to_string))
+            .collect();
+        ready.labels = PageLabels::from_labels(labels);
+        ready.lang = Lang::Pt;
+        // Posição restaurada por outra execução não pode mover o alvo do teste.
+        ready.visible = PageNo::first();
+        ready.sync_page_input();
+        Some(ready)
+    }
+
+    #[test]
+    fn page_submit_takes_a_pdf_label_and_shows_both_positions() {
+        let Some(mut ready) = labeled_ready(&[Some("capa"), Some("i"), Some("ii")]) else {
+            return;
+        };
+        if ready.page_count() < 3 {
+            return;
+        }
+        ready.page_input = "ii".into();
+        ready.submit_page_input();
+        assert_eq!(ready.visible.index(), 2, "o rótulo leva à página certa");
+        // Nunca o índice 0-based: o campo fica na posição física em base 1 e
+        // o rótulo aparece ao lado.
+        assert_eq!(ready.page_input(), "3");
+        assert_eq!(ready.page_label(ready.visible), Some("ii"));
+        assert_eq!(ready.page_title(ready.visible), "ii · 3");
+    }
+
+    #[test]
+    fn repeated_label_lists_physical_candidates_without_jumping() {
+        let Some(mut ready) = labeled_ready(&[Some("i"), Some("i")]) else {
+            return;
+        };
+        if ready.page_count() < 2 {
+            return;
+        }
+        ready.page_input = "i".into();
+        ready.submit_page_input();
+        assert_eq!(
+            ready.visible.index(),
+            0,
+            "rótulo repetido não escolhe sozinho"
+        );
+        assert_eq!(ready.page_input(), "1");
+        let status = ready.save_status.clone().expect("aviso com os candidatos");
+        assert!(status.contains("1, 2"), "{status}");
+        assert!(status.contains("p1"), "{status}");
+        // A escolha explícita chega.
+        ready.page_input = "p2".into();
+        ready.submit_page_input();
+        assert_eq!(ready.visible.index(), 1);
+    }
+
+    #[test]
+    fn ambiguous_numeric_query_names_both_readings_before_jumping() {
+        let Some(mut ready) = labeled_ready(&[Some("3"), None, None, None]) else {
+            return;
+        };
+        if ready.page_count() < 4 {
+            return;
+        }
+        ready.page_input = "3".into();
+        ready.submit_page_input();
+        assert_eq!(ready.visible.index(), 0, "consulta ambígua não salta");
+        let status = ready.save_status.clone().expect("as duas leituras");
+        assert!(status.contains("p3"), "{status}");
+        assert!(status.contains("l3"), "{status}");
+        // Prefixo resolve cada leitura.
+        ready.page_input = "l3".into();
+        ready.submit_page_input();
+        assert_eq!(ready.visible.index(), 0);
+        ready.page_input = "p3".into();
+        ready.submit_page_input();
+        assert_eq!(ready.visible.index(), 2);
+    }
+
+    #[test]
+    fn document_without_labels_keeps_base_one_positions() {
+        let Some(mut ready) = labeled_ready(&[None, None, None]) else {
+            return;
+        };
+        if ready.page_count() < 3 {
+            return;
+        }
+        ready.page_input = "2".into();
+        ready.submit_page_input();
+        assert_eq!(ready.visible.index(), 1);
+        assert_eq!(ready.page_label(ready.visible), None);
+        assert_eq!(ready.page_title(ready.visible), "2");
     }
 
     #[test]
