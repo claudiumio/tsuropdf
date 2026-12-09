@@ -239,7 +239,7 @@ static WORKER: LazyLock<Arc<Shared>> = LazyLock::new(|| {
     let worker = shared.clone();
     std::thread::Builder::new()
         .name("tsuro-pdfium".into())
-        .spawn(move || serve(&worker))
+        .spawn(move || serve_with_guard(&worker, serve))
         .expect("não foi possível iniciar a thread do motor PDF");
     shared
 });
@@ -277,12 +277,16 @@ fn static_bytes(bytes: &Arc<[u8]>) -> &'static [u8] {
     unsafe { &*Arc::as_ptr(bytes) }
 }
 
+/// Roda `body` com a fila fechando ao sair, inclusive por pânico: quem chamar
+/// depois recebe `WORKER_GONE` em vez de esperar resposta para sempre.
+fn serve_with_guard(shared: &Shared, body: impl FnOnce(&Shared)) {
+    let _close = CloseOnExit(shared);
+    body(shared);
+}
+
 /// Corpo da worker: a `Pdfium` do processo (static) e um `PdfDocument` por
 /// aba, identificado pelo `doc_id` que a worker mesma distribui.
 fn serve(shared: &Shared) {
-    // Fecha a fila ao sair, inclusive por pânico: quem chamar depois recebe
-    // `WORKER_GONE` em vez de esperar resposta para sempre.
-    let _close = CloseOnExit(shared);
     let mut documents: HashMap<u64, LiveDoc> = HashMap::new();
     let mut next_id = 1u64;
     while let Some(request) = shared.next() {
@@ -1286,9 +1290,9 @@ mod tests {
             reply: reply.clone(),
         };
         for _ in 0..3 {
-            shared.send(render(true));
+            shared.send(render(true)).expect("fila aberta");
         }
-        shared.send(render(false));
+        shared.send(render(false)).expect("fila aberta");
         let first = shared.next().expect("primeiro da fila");
         assert!(!first.is_background(), "o visível furou a fila");
         // Dentro da classe a ordem é a de chegada.
@@ -1305,8 +1309,9 @@ mod tests {
         let shared = Arc::new(Shared::default());
         let worker = shared.clone();
         let handle = std::thread::spawn(move || {
-            let _close = CloseOnExit(&worker);
-            panic!("worker morre");
+            // O mesmo invólucro que a thread do motor usa: se o guard sair de
+            // lá, este teste falha.
+            serve_with_guard(&worker, |_| panic!("worker morre"));
         });
         assert!(handle.join().is_err());
         let err = shared
