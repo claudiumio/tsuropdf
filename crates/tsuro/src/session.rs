@@ -3372,6 +3372,9 @@ pub enum Message {
         page_pt: [f32; 2],
     },
     CopySelection,
+    /// Opt-in (F-NAV-03): copia a seleção juntando as linhas do parágrafo.
+    /// A cópia crua continua sendo `CopySelection`.
+    CopyParagraph,
     /// ⋯/M: destaques como Markdown na área de transferência; ignora sem itens.
     CopyAnnotations,
     /// ⋯: marcações como arquivo Markdown escolhido no diálogo (#135).
@@ -4474,6 +4477,48 @@ impl Session {
                     ready.overflow_open = false;
                     if let Some(text) = ready.selection_plain_text() {
                         return clipboard::write(text);
+                    }
+                }
+                Task::none()
+            }
+            Message::CopyParagraph => {
+                if let Session::Ready(ready) = self {
+                    ready.overflow_open = false;
+                    let Some(sel) = ready.selection.clone() else {
+                        return Task::none();
+                    };
+                    let layer = ready
+                        .pages
+                        .text
+                        .get(sel.page.index() as usize)
+                        .and_then(|layer| layer.as_ref());
+                    let joined = layer.and_then(|layer| crate::copy::paragraph(layer, sel.range));
+                    let raw = ready.selection_plain_text();
+                    // Sem geometria confiável: o texto original vai inteiro e
+                    // o aviso diz que não houve junção. Sem aviso de sucesso:
+                    // a escrita no clipboard não reporta falha, então o
+                    // comando nunca afirma que copiou.
+                    let unavailable = joined.is_none();
+                    if unavailable {
+                        ready.save_status = Some(
+                            ready
+                                .lang
+                                .pick(
+                                    "Junção segura indisponível: texto original copiado.",
+                                    "Safe joining unavailable: original text copied.",
+                                )
+                                .into(),
+                        );
+                    }
+                    match joined {
+                        Some(paragraph) if paragraph.joined => {
+                            return clipboard::write(paragraph.text)
+                        }
+                        _ => {
+                            if let Some(raw) = raw {
+                                return clipboard::write(raw);
+                            }
+                        }
                     }
                 }
                 Task::none()
@@ -7318,6 +7363,8 @@ pub(crate) fn keyboard_message(
             Key::Character("t" | "T") => return Some(Message::PickFile),
             Key::Character("w" | "W") => return Some(Message::CloseTabActive),
             // Aceleradores padrão (#72); guarda de foco cobre os campos.
+            // Shift+C: cópia como parágrafo (F-NAV-03), opt-in.
+            Key::Character("c" | "C") if modifiers.shift() => return Some(Message::CopyParagraph),
             Key::Character("c" | "C") => return Some(Message::CopySelection),
             Key::Character("f" | "F") => return Some(Message::FocusSearch),
             Key::Character("o" | "O") => return Some(Message::PickFile),
@@ -7530,6 +7577,11 @@ pub(crate) fn shortcut_hint(msg: &Message) -> Option<&'static str> {
         } else {
             "Ctrl+C"
         }),
+        Message::CopyParagraph => Some(if cfg!(target_os = "macos") {
+            "Cmd+Shift+C"
+        } else {
+            "Ctrl+Shift+C"
+        }),
         Message::OpenPrintDialog => Some(if cfg!(target_os = "macos") {
             "Cmd+P"
         } else {
@@ -7705,6 +7757,11 @@ impl Ready {
                     "copy",
                     lang.pick("Copiar seleção", "Copy selection"),
                     Message::CopySelection,
+                ));
+                entries.push(cmd(
+                    "copy",
+                    lang.pick("Copiar como parágrafo", "Copy as paragraph"),
+                    Message::CopyParagraph,
                 ));
             }
             if !self.annotations.is_empty() {
