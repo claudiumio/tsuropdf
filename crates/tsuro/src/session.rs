@@ -13150,12 +13150,12 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn copy_paragraph_is_a_document_command() {
         assert!(acts_on_active_document(&Message::CopyParagraph));
         assert!(acts_on_active_document(&Message::CopySelection));
     }
 
+    #[test]
     fn settings_modal_preserves_theme_and_default_reader_actions() {
         let prefs =
             std::env::temp_dir().join(format!("tsuro-settings-modal-prefs-{}", std::process::id()));
