@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+use crate::content::{content_hash, ContentId};
 use crate::page::{PageNo, Quad};
 use crate::positions::{escape_field, escape_path, unescape_field, unescape_path};
 use crate::session::{AnnotKind, Annotation, TextRange};
@@ -22,14 +23,6 @@ const LOCK: &str = "lock";
 const JOURNAL: &str = "journal";
 const PREV: &str = "prev";
 const TMP: &str = "tmp";
-
-/// Identidade do conteúdo do PDF; o caminho do `Checkpoint` é só exibição.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ContentId {
-    pub hash: u64,
-    pub len: u64,
-    pub pages: u32,
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Checkpoint {
@@ -99,13 +92,6 @@ pub(crate) struct CheckpointDone {
     pub journal: Option<Arc<Journal>>,
     pub result: Result<(), String>,
     pub adopt: Option<Abandoned>,
-}
-
-/// FNV-1a 64 (decisão D-C): pega mudança acidental, não adulteração.
-pub(crate) fn content_hash(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
 }
 
 #[cfg(test)]

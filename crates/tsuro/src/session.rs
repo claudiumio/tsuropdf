@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use iced::clipboard;
@@ -16,23 +16,26 @@ use crate::browse::{
     display_path, drop_recent, is_pdf, list_path, load_recents, merge_recents, parent_of,
     push_recent, read_recents, save_recents, EmptyState, FsEntry, Thumb,
 };
+use crate::content::{content_hash, ContentId};
 use crate::engine::PdfiumEngine;
 use crate::i18n::Lang;
 use crate::kiri::Theme;
 use crate::kiri::Tokens;
+use crate::labels::{PageLabels, PageQuery};
 use crate::page::{
     Bitmap, EngineError, Glyph, MediaBox, Outline, OutlineItem, PageEngine, PageNo, PageSurface,
     PixelRect, Quad, Scale, TextLayer, Viewport,
 };
 use crate::positions::{
-    file_identity, find_position, read_positions, record_position, save_positions, DocPosition,
+    content_candidates, file_identity, find_position, migrate_position, read_positions,
+    record_position, save_positions, DocPosition,
 };
 use crate::prefs::{read_lang, read_theme_pref, save_lang, save_theme_pref, ThemePref};
 use crate::print::{
     print_selection_pdf, print_source, write_and_open_print_pdf, PrintMarks, PrintOrientation,
     PrintRange, PrintSelection, MAX_COPIES,
 };
-use crate::recovery::{self, Abandoned, Checkpoint, CheckpointJob, ContentId, Journal};
+use crate::recovery::{self, Abandoned, Checkpoint, CheckpointJob, Journal};
 use crate::search::Search;
 use crate::spool::{list_printers, spool_pdf, PrinterInfo};
 use crate::update::{self, release_version, UpdateError};
@@ -240,6 +243,7 @@ fn export_annotations(
     source: &std::path::Path,
     annotations: &[Annotation],
     text: &[Option<TextLayer>],
+    labels: &PageLabels,
     lang: Lang,
     dest: Option<PathBuf>,
 ) -> Option<String> {
@@ -253,7 +257,7 @@ fn export_annotations(
             .into(),
         );
     }
-    let md = annotations_markdown(&doc_file_name(source), annotations, text)?;
+    let md = annotations_markdown(&doc_file_name(source), annotations, text, labels)?;
     Some(match std::fs::write(&dest, md + "\n") {
         Ok(()) => format!(
             "{} {}",
@@ -585,6 +589,7 @@ fn annotations_markdown(
     doc_name: &str,
     annotations: &[Annotation],
     text: &[Option<TextLayer>],
+    labels: &PageLabels,
 ) -> Option<String> {
     if annotations.is_empty() {
         return None;
@@ -631,12 +636,18 @@ fn annotations_markdown(
         }
         let note = note_lines.join("  \n  ");
         let n = annot.page.index() + 1;
+        // Com rótulo no PDF os dois aparecem: o rótulo original para o leitor
+        // reconhecer a página, a posição física para desambiguar repetidos.
+        let page = match labels.label(annot.page) {
+            Some(label) => format!("p.{n} ({})", md_escape(label)),
+            None => format!("p.{n}"),
+        };
         lines.push(match annot.kind {
-            AnnotKind::Note if !note.is_empty() => format!("- p.{n} — {quote} — Nota: \"{note}\""),
-            AnnotKind::Note => format!("- p.{n} — {quote} _(nota)_"),
-            AnnotKind::Highlight => format!("- p.{n} — {quote} _(destaque)_"),
-            AnnotKind::Underline => format!("- p.{n} — {quote} _(sublinhado)_"),
-            AnnotKind::Strikeout => format!("- p.{n} — {quote} _(riscado)_"),
+            AnnotKind::Note if !note.is_empty() => format!("- {page} — {quote} — Nota: \"{note}\""),
+            AnnotKind::Note => format!("- {page} — {quote} _(nota)_"),
+            AnnotKind::Highlight => format!("- {page} — {quote} _(destaque)_"),
+            AnnotKind::Underline => format!("- {page} — {quote} _(sublinhado)_"),
+            AnnotKind::Strikeout => format!("- {page} — {quote} _(riscado)_"),
         });
     }
     Some(lines.join("\n"))
@@ -917,6 +928,13 @@ impl RecoveryState {
             Self::Incompativel(other)
         }
     }
+}
+
+/// Posições de outras instâncias com o mesmo conteúdo (#140), mais recente
+/// primeiro. Nunca aplicada sem escolha do usuário.
+#[derive(Debug, Clone)]
+pub(crate) struct PositionOffer {
+    pub candidates: Vec<(PathBuf, DocPosition)>,
 }
 
 impl Ready {
@@ -2701,6 +2719,12 @@ pub struct Ready {
     outline_cursor: Option<Vec<usize>>,
     /// Evita disparar mais de um task de carregamento de outline por documento.
     outline_load_issued: bool,
+    /// Rótulos de página do PDF (`/PageLabels`), separados da posição física
+    /// (F-NAV-02). Vazio até a extração — e para sempre num PDF sem rótulos.
+    pub labels: PageLabels,
+    /// Rótulos já pedidos (uma vez por documento). A extração sai depois da
+    /// primeira página na tela: nada de atrasar a leitura por enfeite.
+    labels_issued: bool,
     /// Catálogo de caixas já pedido (uma vez). O contínuo não espera `PageData`
     /// para saber a altura de cada página.
     media_boxes_issued: bool,
@@ -2788,6 +2812,9 @@ pub struct Ready {
     /// Diário antigo esperando a adoção (só depois do primeiro checkpoint próprio).
     adopt: Option<Abandoned>,
     pub(crate) recovery: RecoveryState,
+    /// Oferta de retomada por conteúdo (#140): posições de outras cópias do
+    /// mesmo arquivo. Vive só na memória e some ao aceitar ou descartar.
+    pub(crate) position_offer: Option<PositionOffer>,
     /// Confirmação do descarte no cartão de recuperação (`Descartar pede confirmação`).
     pub(crate) discard_ask: bool,
     /// Última gravação do diário falhou: linha de aviso, independente do cartão.
@@ -3445,6 +3472,9 @@ pub enum Message {
         page_pt: [f32; 2],
     },
     CopySelection,
+    /// Opt-in (F-NAV-03): copia a seleção juntando as linhas do parágrafo.
+    /// A cópia crua continua sendo `CopySelection`.
+    CopyParagraph,
     /// ⋯/M: destaques como Markdown na área de transferência; ignora sem itens.
     CopyAnnotations,
     /// ⋯: marcações como arquivo Markdown escolhido no diálogo (#135).
@@ -3492,6 +3522,10 @@ pub enum Message {
     RecoveryDiscardAsk(bool),
     RecoveryDiscardConfirm,
     RecoveryLater,
+    /// Aceite da retomada por conteúdo (#140): índice em `PositionOffer`.
+    PositionResume(usize),
+    /// "Começar do início": fecha a oferta sem restaurar nada.
+    PositionDismiss,
     /// Configurações → Recuperação: esquecer diários sem dono (com confirmação).
     ForgetRecoveryAsk(bool),
     ForgetRecoveryConfirm,
@@ -3546,6 +3580,13 @@ pub enum Message {
     OutlineLoaded {
         doc_gen: u64,
         outline: Option<Outline>,
+    },
+    /// Resultado da extração de rótulos de página (`/PageLabels`). Vazio =
+    /// PDF sem rótulos ou extração que falhou: a leitura segue na posição
+    /// física, sem erro na tela.
+    LabelsLoaded {
+        doc_gen: u64,
+        labels: PageLabels,
     },
     /// Clique em um item do sumário: navega (com clamp) para a página do item.
     OutlineJump(PageNo),
@@ -4108,6 +4149,22 @@ impl Session {
                 }
                 Task::none()
             }
+            Message::PositionResume(index) => {
+                let follow = if let Session::Ready(tabs) = self {
+                    let ready = tabs.active_mut();
+                    ready.resume_position(index);
+                    nav_follow(ready)
+                } else {
+                    Task::none()
+                };
+                Task::batch([self.schedule_work(), follow])
+            }
+            Message::PositionDismiss => {
+                if let Session::Ready(tabs) = self {
+                    tabs.active_mut().position_offer = None;
+                }
+                Task::none()
+            }
             Message::ForgetRecoveryAsk(ask) => {
                 self.settings_mut().forget_ask = ask;
                 Task::none()
@@ -4563,6 +4620,48 @@ impl Session {
                 }
                 Task::none()
             }
+            Message::CopyParagraph => {
+                if let Session::Ready(ready) = self {
+                    ready.overflow_open = false;
+                    let Some(sel) = ready.selection.clone() else {
+                        return Task::none();
+                    };
+                    let layer = ready
+                        .pages
+                        .text
+                        .get(sel.page.index() as usize)
+                        .and_then(|layer| layer.as_ref());
+                    let joined = layer.and_then(|layer| crate::copy::paragraph(layer, sel.range));
+                    let raw = ready.selection_plain_text();
+                    // Sem geometria confiável: o texto original vai inteiro e
+                    // o aviso diz que não houve junção. Sem aviso de sucesso:
+                    // a escrita no clipboard não reporta falha, então o
+                    // comando nunca afirma que copiou.
+                    let unavailable = joined.is_none();
+                    if unavailable {
+                        ready.save_status = Some(
+                            ready
+                                .lang
+                                .pick(
+                                    "Junção segura indisponível: texto original copiado.",
+                                    "Safe joining unavailable: original text copied.",
+                                )
+                                .into(),
+                        );
+                    }
+                    match joined {
+                        Some(paragraph) if paragraph.joined => {
+                            return clipboard::write(paragraph.text)
+                        }
+                        _ => {
+                            if let Some(raw) = raw {
+                                return clipboard::write(raw);
+                            }
+                        }
+                    }
+                }
+                Task::none()
+            }
             Message::CopyAnnotations => {
                 if let Session::Ready(ready) = self {
                     ready.overflow_open = false;
@@ -4571,6 +4670,7 @@ impl Session {
                             &doc_file_name(ready.source.path()),
                             &ready.annotations,
                             &ready.pages.text,
+                            &ready.labels,
                         ) {
                             ready.save_status = Some(
                                 ready
@@ -4600,6 +4700,7 @@ impl Session {
                             ready.source.path(),
                             &ready.annotations,
                             &ready.pages.text,
+                            &ready.labels,
                             ready.lang,
                             dest,
                         ) {
@@ -4952,6 +5053,14 @@ impl Session {
                 // nada mais é despachado e a folha trava em "Renderizando…".
                 self.schedule_work()
             }
+            Message::LabelsLoaded { doc_gen, labels } => {
+                if let Session::Ready(tabs) = self {
+                    if let Some(ready) = tabs.by_gen(doc_gen) {
+                        ready.labels = labels;
+                    }
+                }
+                self.schedule_work()
+            }
             Message::SetPanelTab(tab) => {
                 if let Session::Ready(ready) = self {
                     // Sumário só existe com outline; sem ele, cai em Páginas.
@@ -5059,6 +5168,10 @@ impl Session {
                 if let Session::Ready(ready) = self {
                     if ready.close_ask.is_some() {
                         ready.close_ask = None;
+                        return Task::none();
+                    }
+                    // Retomada por conteúdo (#140): Esc é "Começar do início".
+                    if ready.position_offer.take().is_some() {
                         return Task::none();
                     }
                     // Início por cima das abas: Esc volta ao documento ativo.
@@ -6945,6 +7058,13 @@ impl Session {
             let doc_gen = ready.open_gen;
             return media_boxes_task(ready.engine.clone(), doc_gen);
         }
+        // Rótulos depois da caixa de todas as páginas: o contínuo precisa da
+        // altura para desenhar; o rótulo só muda texto.
+        if !ready.labels_issued {
+            ready.labels_issued = true;
+            let doc_gen = ready.open_gen;
+            return labels_task(ready.engine.clone(), doc_gen);
+        }
         // Texto da página na tela (seleção, busca) antes do prefetch.
         if ready.wants_page_data(ready.visible) {
             let page = ready.visible;
@@ -7158,6 +7278,7 @@ fn the_app_sent_it(message: &Message) -> bool {
             | Message::Rendered { .. }
             | Message::Checkpointed { .. }
             | Message::OutlineLoaded { .. }
+            | Message::LabelsLoaded { .. }
             | Message::RecentsReady(_)
             | Message::ListingReady { .. }
             | Message::ThumbReady { .. }
@@ -7270,6 +7391,22 @@ fn outline_task(engine: PdfiumEngine, doc_gen: u64) -> Task<Message> {
                 .flatten()
         },
         move |outline| Message::OutlineLoaded { doc_gen, outline },
+    )
+}
+
+/// Lê os rótulos de página (`/PageLabels`) em background, depois da primeira
+/// página na tela. Extração vazia (PDF sem rótulos, falha de leitura) só
+/// mantém a posição física: nunca vira erro de abertura.
+fn labels_task(engine: PdfiumEngine, doc_gen: u64) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || engine.labels())
+                .await
+                .ok()
+                .and_then(|result| result.ok())
+                .unwrap_or_default()
+        },
+        move |labels| Message::LabelsLoaded { doc_gen, labels },
     )
 }
 
@@ -7449,6 +7586,8 @@ pub(crate) fn keyboard_message(
             Key::Character("t" | "T") => return Some(Message::PickFile),
             Key::Character("w" | "W") => return Some(Message::CloseTabActive),
             // Aceleradores padrão (#72); guarda de foco cobre os campos.
+            // Shift+C: cópia como parágrafo (F-NAV-03), opt-in.
+            Key::Character("c" | "C") if modifiers.shift() => return Some(Message::CopyParagraph),
             Key::Character("c" | "C") => return Some(Message::CopySelection),
             Key::Character("f" | "F") => return Some(Message::FocusSearch),
             Key::Character("o" | "O") => return Some(Message::PickFile),
@@ -7661,6 +7800,11 @@ pub(crate) fn shortcut_hint(msg: &Message) -> Option<&'static str> {
         } else {
             "Ctrl+C"
         }),
+        Message::CopyParagraph => Some(if cfg!(target_os = "macos") {
+            "Cmd+Shift+C"
+        } else {
+            "Ctrl+Shift+C"
+        }),
         Message::OpenPrintDialog => Some(if cfg!(target_os = "macos") {
             "Cmd+P"
         } else {
@@ -7836,6 +7980,11 @@ impl Ready {
                     "copy",
                     lang.pick("Copiar seleção", "Copy selection"),
                     Message::CopySelection,
+                ));
+                entries.push(cmd(
+                    "copy",
+                    lang.pick("Copiar como parágrafo", "Copy as paragraph"),
+                    Message::CopyParagraph,
                 ));
             }
             if !self.annotations.is_empty() {
@@ -8094,6 +8243,17 @@ impl Ready {
 
     pub fn page_input(&self) -> &str {
         &self.page_input
+    }
+
+    /// Rótulo original do PDF para a página (`/PageLabels`), quando existe.
+    pub fn page_label(&self, page: PageNo) -> Option<&str> {
+        self.labels.label(page)
+    }
+
+    /// Rótulo e posição física juntos (`iv · 4`): onde os dois precisam
+    /// aparecer sem ambiguidade.
+    pub fn page_title(&self, page: PageNo) -> String {
+        self.labels.titled(page)
     }
 
     pub(crate) fn surface(&self, page: PageNo, scale: Scale) -> Option<&CachedSurface> {
@@ -9465,7 +9625,9 @@ impl Ready {
     }
 
     /// Persiste página, zoom e modo atuais; silencioso se ilegível/erro.
-    fn save_position(&self) {
+    /// `origin` aposenta a entrada de outra cópia quando o aceite da retomada
+    /// por conteúdo confirma que ela saiu do lugar (#140).
+    fn save_position_at(&self, origin: Option<&Path>) {
         let path = self.source.path();
         let Some((size, mtime)) = file_identity(path) else {
             return;
@@ -9476,17 +9638,40 @@ impl Ready {
             mode: self.view_mode,
             size,
             mtime,
+            hash: Some(self.content.hash),
         };
-        let entries = record_position(read_positions(), path.to_path_buf(), pos);
+        let entries = match origin {
+            Some(origin) => migrate_position(read_positions(), origin, path.to_path_buf(), pos),
+            None => record_position(read_positions(), path.to_path_buf(), pos),
+        };
         let _ = save_positions(&entries);
     }
 
-    /// Restaura página+zoom+modo do arquivo (identidade precisa); zera o histórico.
+    fn save_position(&self) {
+        self.save_position_at(None);
+    }
+
+    /// Restaura página+zoom+modo do arquivo. A instância vence: se a entrada
+    /// deste caminho confere, aplica em silêncio. Senão, cópias com o mesmo
+    /// conteúdo viram oferta (#140) — nunca escolha automática.
     fn restore_position(&mut self) {
         let path = self.source.path().to_path_buf();
-        let Some(pos) = find_position(&read_positions(), &path) else {
+        let entries = read_positions();
+        if let Some(pos) = find_position(&entries, &path, self.content) {
+            self.apply_stored_position(pos);
             return;
-        };
+        }
+        // Cartão de recuperação ocupa a abertura: os dois não disputam a tela.
+        if self.recovery != RecoveryState::Nenhum {
+            return;
+        }
+        let candidates = content_candidates(&entries, &path, self.content);
+        if !candidates.is_empty() {
+            self.position_offer = Some(PositionOffer { candidates });
+        }
+    }
+
+    fn apply_stored_position(&mut self, pos: DocPosition) {
         self.zoom = pos.zoom;
         self.view_mode = pos.mode;
         let idx = pos.page.min(self.pages.total.saturating_sub(1));
@@ -9496,6 +9681,31 @@ impl Ready {
             self.doc_scroll_y = self.page_offset(self.visible);
         }
         self.history.reset(self.live_entry());
+    }
+
+    /// Aceite da oferta: aplica a posição da candidata `index` e grava a
+    /// posição no caminho aberto, aposentando a origem se ela sumiu.
+    fn resume_position(&mut self, index: usize) {
+        let Some(offer) = self.position_offer.take() else {
+            return;
+        };
+        let Some((origin, pos)) = offer.candidates.get(index).cloned() else {
+            return;
+        };
+        self.zoom = pos.zoom;
+        self.view_mode = pos.mode;
+        let idx = pos.page.min(self.pages.total.saturating_sub(1));
+        self.visible = PageNo::from_index(idx);
+        // Sem passar por `go_to`: retomar pode cair na página já visível, e
+        // mesmo assim o bitmap e a rolagem têm de sair agora, não no próximo
+        // gesto. A geração nova é o que o pedido de render enxerga.
+        self.bump_render_gen();
+        self.sync_page_input();
+        if self.view_mode == ViewMode::Continuous {
+            self.doc_scroll_y = self.page_offset(self.visible);
+        }
+        self.history.reset(self.live_entry());
+        self.save_position_at(Some(origin.as_path()));
     }
 
     /// Troca o documento pelo recém-lido do disco, mantendo a posição de
@@ -9577,28 +9787,59 @@ impl Ready {
     }
 
     fn submit_page_input(&mut self) {
-        let draft = self.page_input.trim();
-        if draft.is_empty() {
+        let draft = self.page_input.trim().to_string();
+        if draft.is_empty() || self.pages.total == 0 {
             self.sync_page_input();
             return;
         }
-        match draft.parse::<u32>() {
-            Ok(0) => {
-                if self.pages.total == 0 {
-                    self.sync_page_input();
-                    return;
-                }
-                self.navigate_to(PageNo::first());
+        match self.labels.find(&draft, self.pages.total) {
+            PageQuery::Page(page) => self.navigate_to(page),
+            // Salto ambíguo não acontece: as duas leituras aparecem na linha
+            // de status e o campo volta para a página atual.
+            PageQuery::Ambiguous { physical, labels } => {
+                self.save_status = Some(self.ambiguous_status(&draft, physical, &labels));
+                self.sync_page_input();
             }
-            Ok(one_based) if one_based >= 1 => {
-                if self.pages.total == 0 {
-                    self.sync_page_input();
-                    return;
+            PageQuery::NotFound => {
+                if self.labels.has_any() {
+                    self.save_status = Some(format!(
+                        "{} «{draft}»",
+                        self.lang.pick("Página não encontrada:", "Page not found:")
+                    ));
                 }
-                let idx = (one_based - 1).min(self.pages.total - 1);
-                self.navigate_to(PageNo::from_index(idx));
+                self.sync_page_input();
             }
-            _ => self.sync_page_input(),
+        }
+    }
+
+    /// Explica uma consulta ambígua sem saltar (F-NAV-02): número que também é
+    /// rótulo, ou rótulo repetido, sempre com as posições físicas em base 1.
+    fn ambiguous_status(&self, query: &str, physical: Option<PageNo>, labels: &[PageNo]) -> String {
+        let positions: Vec<String> = labels.iter().map(|p| (p.index() + 1).to_string()).collect();
+        let first = positions.first().map(String::as_str).unwrap_or("1");
+        match (self.lang, physical) {
+            (Lang::Pt, Some(page)) if labels.len() == 1 => format!(
+                "«{query}» é a página {} e também o rótulo da página {}. Digite p{} para a posição física ou l{query} para o rótulo.",
+                page.index() + 1,
+                labels[0].index() + 1,
+                page.index() + 1,
+            ),
+            (Lang::En, Some(page)) if labels.len() == 1 => format!(
+                "“{query}” is page {} and also the label of page {}. Type p{} for the physical position or l{query} for the label.",
+                page.index() + 1,
+                labels[0].index() + 1,
+                page.index() + 1,
+            ),
+            (Lang::Pt, _) => format!(
+                "O rótulo «{query}» aparece em {} páginas: {}. Digite p{first} para ir à posição física.",
+                labels.len(),
+                positions.join(", "),
+            ),
+            (Lang::En, _) => format!(
+                "The label “{query}” sits on {} pages: {}. Type p{first} to go to a physical position.",
+                labels.len(),
+                positions.join(", "),
+            ),
         }
     }
 
@@ -10013,7 +10254,7 @@ impl Document {
             })
         };
         let content = ContentId {
-            hash: recovery::content_hash(&bytes),
+            hash: content_hash(&bytes),
             len: bytes.len() as u64,
             pages: engine.page_count(),
         };
@@ -10054,6 +10295,8 @@ impl Document {
             outline_collapsed: HashSet::new(),
             outline_cursor: None,
             outline_load_issued: false,
+            labels: PageLabels::default(),
+            labels_issued: false,
             media_boxes_issued: false,
             pages_scroll_y: 0.0,
             doc_scroll_x: 0.0,
@@ -10105,6 +10348,7 @@ impl Document {
             checkpoint_inflight: false,
             adopt: None,
             recovery: RecoveryState::Nenhum,
+            position_offer: None,
             discard_ask: false,
             journal_failed: false,
             viewport: Viewport {
@@ -13584,7 +13828,7 @@ mod tests {
             fake_annot(2, 0, 16, 23, AnnotKind::Strikeout, ""),
             fake_annot(3, 0, 0, 8, AnnotKind::Highlight, ""),
         ];
-        let md = annotations_markdown("guia.pdf", &annots, &text).unwrap();
+        let md = annotations_markdown("guia.pdf", &annots, &text, &PageLabels::default()).unwrap();
         assert_eq!(
             md,
             "## Destaques — guia.pdf\n\
@@ -13599,8 +13843,25 @@ mod tests {
     fn copy_annotations_collapses_whitespace_to_one_line() {
         let text = vec![fake_layer(0, "primeiro\n   trecho")];
         let annots = vec![fake_annot(1, 0, 0, 18, AnnotKind::Highlight, "")];
-        let md = annotations_markdown("doc.pdf", &annots, &text).unwrap();
+        let md = annotations_markdown("doc.pdf", &annots, &text, &PageLabels::default()).unwrap();
         assert!(md.ends_with("- p.1 — \"primeiro trecho\" _(destaque)_"));
+    }
+
+    #[test]
+    fn markdown_keeps_original_label_and_physical_position() {
+        let text = vec![fake_layer(0, "trecho"), fake_layer(1, "outra")];
+        let annots = vec![
+            fake_annot(1, 0, 0, 6, AnnotKind::Highlight, ""),
+            fake_annot(2, 1, 0, 5, AnnotKind::Note, "nota"),
+        ];
+        let labels = PageLabels::from_labels(vec![Some("capa".into()), Some("i*i".into()), None]);
+        assert_eq!(
+            annotations_markdown("doc.pdf", &annots, &text, &labels).unwrap(),
+            "## Destaques — doc.pdf\n\
+             \n\
+             - p.1 (capa) — \"trecho\" _(destaque)_\n\
+             - p.2 (i\\*i) — \"outra\" — Nota: \"nota\""
+        );
     }
 
     #[test]
@@ -13612,7 +13873,7 @@ mod tests {
             // a forma existe caso uma nota sem texto apareça.
             fake_annot(2, 0, 7, 13, AnnotKind::Note, ""),
         ];
-        let md = annotations_markdown("doc.pdf", &annots, &text).unwrap();
+        let md = annotations_markdown("doc.pdf", &annots, &text, &PageLabels::default()).unwrap();
         assert_eq!(
             md,
             "## Destaques — doc.pdf\n\
@@ -13625,7 +13886,7 @@ mod tests {
     #[test]
     fn markdown_reports_unavailable_excerpts_instead_of_dropping_them() {
         let text = vec![fake_layer(0, "trecho")];
-        assert!(annotations_markdown("doc.pdf", &[], &text).is_none());
+        assert!(annotations_markdown("doc.pdf", &[], &text, &PageLabels::default()).is_none());
         let annots = vec![
             fake_annot(1, 0, 0, 0, AnnotKind::Highlight, ""),
             fake_annot(2, 0, 50, 60, AnnotKind::Underline, ""),
@@ -13633,7 +13894,7 @@ mod tests {
             fake_annot(4, 1, 0, 6, AnnotKind::Strikeout, ""),
         ];
         assert_eq!(
-            annotations_markdown("doc.pdf", &annots, &text).unwrap(),
+            annotations_markdown("doc.pdf", &annots, &text, &PageLabels::default()).unwrap(),
             "## Destaques — doc.pdf\n\
              \n\
              - p.1 — _(trecho indisponível)_ _(destaque)_\n\
@@ -13657,7 +13918,7 @@ mod tests {
             "Revisar ação\n\n\n- item_a\n===\n2. depois #fim\n  `código`  \n\n",
         )];
         assert_eq!(
-            annotations_markdown("relatório_final\n.pdf", &annots, &text).unwrap(),
+            annotations_markdown("relatório_final\n.pdf", &annots, &text, &PageLabels::default()).unwrap(),
             "## Destaques — relatório\\_final .pdf\n\
              \n\
              - p.1 — \"função \\*crítica\\* \\[ver\\] \\<b\\> \\& cia\" — Nota: \"Revisar ação  \n    \n  \
@@ -13685,9 +13946,23 @@ mod tests {
         let text = vec![fake_layer(0, "ola mundo")];
         let annots = vec![fake_annot(1, 0, 0, 3, AnnotKind::Note, "linha 1\nlinha 2")];
 
-        let status = export_annotations(&source, &annots, &text, Lang::Pt, Some(dest.clone()));
+        let status = export_annotations(
+            &source,
+            &annots,
+            &text,
+            &PageLabels::default(),
+            Lang::Pt,
+            Some(dest.clone()),
+        );
         let written = std::fs::read_to_string(&dest).unwrap();
-        let status_en = export_annotations(&source, &annots, &text, Lang::En, Some(dest));
+        let status_en = export_annotations(
+            &source,
+            &annots,
+            &text,
+            &PageLabels::default(),
+            Lang::En,
+            Some(dest),
+        );
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(
@@ -13705,7 +13980,14 @@ mod tests {
     fn export_cancel_writes_nothing_and_says_nothing() {
         let dir = export_tmp("cancel");
         let annots = vec![fake_annot(1, 0, 0, 3, AnnotKind::Highlight, "")];
-        let status = export_annotations(&dir.join("guia.pdf"), &annots, &[], Lang::Pt, None);
+        let status = export_annotations(
+            &dir.join("guia.pdf"),
+            &annots,
+            &[],
+            &PageLabels::default(),
+            Lang::Pt,
+            None,
+        );
         let entries = std::fs::read_dir(&dir).unwrap().count();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(status, None);
@@ -13719,11 +14001,25 @@ mod tests {
         std::fs::write(&source, b"%PDF-1.4 original").unwrap();
         let annots = vec![fake_annot(1, 0, 0, 3, AnnotKind::Highlight, "")];
 
-        let refused = export_annotations(&source, &annots, &[], Lang::Pt, Some(source.clone()));
+        let refused = export_annotations(
+            &source,
+            &annots,
+            &[],
+            &PageLabels::default(),
+            Lang::Pt,
+            Some(source.clone()),
+        );
         let pdf_after = std::fs::read(&source).unwrap();
 
         let missing = dir.join("nao-existe").join("notas.md");
-        let failed = export_annotations(&source, &annots, &[], Lang::Pt, Some(missing.clone()));
+        let failed = export_annotations(
+            &source,
+            &annots,
+            &[],
+            &PageLabels::default(),
+            Lang::Pt,
+            Some(missing.clone()),
+        );
         let missing_exists = missing.exists();
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -13931,6 +14227,138 @@ mod tests {
                 assert_eq!(ready.annotations.len(), 1, "arrasto vira marcação");
                 assert_eq!(ready.annotations[0].kind, AnnotKind::Highlight);
                 assert!(ready.selection.is_none(), "a marcação consome a seleção");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Camada de texto mais larga para o modo contínuo (F-MARC-06, #133):
+    /// doze glifos `a..l`, todos com 10 de largura e vão de 10, para cada
+    /// arrasto cair num trecho diferente (arrasto que não muda o trecho é
+    /// clique e não marca).
+    fn wide_tool_layer() -> TextLayer {
+        let glyphs: Vec<Glyph> = (0..12)
+            .map(|i| {
+                let x0 = 10.0 + (i as f32) * 20.0;
+                Glyph::with_len(1, Quad::from_rect(x0, 0.0, x0 + 10.0, 10.0))
+            })
+            .collect();
+        TextLayer {
+            page: PageNo::first(),
+            plain: "abcdefghijkl".to_string(),
+            glyphs,
+        }
+    }
+
+    /// Arrasto de um glifo a outro da camada larga: `from`/`to` são índices
+    /// de glifo, os três `Message` que o usuário produz na folha.
+    fn drag_glyphs(session: &mut Session, from: usize, to: usize) {
+        let page = PageNo::first();
+        let x = |i: usize| 15.0 + (i as f32) * 20.0;
+        apply(
+            session,
+            Message::PointerDown {
+                page,
+                page_pt: [x(from), 5.0],
+                sheet: [0.0, 0.0],
+            },
+        );
+        apply(
+            session,
+            Message::PointerMove {
+                page,
+                page_pt: [x(to), 5.0],
+            },
+        );
+        apply(
+            session,
+            Message::PointerUp {
+                page,
+                page_pt: [x(to), 5.0],
+            },
+        );
+    }
+
+    /// Marcador contínuo (F-MARC-06, #133): com a ferramenta ligada cada
+    /// arrasto vira marcação e a ferramenta continua armada — três trechos
+    /// custam três arrastos e um Esc, não três religadas. Arrasto que nasce
+    /// fora do texto não marca (âncora `exact` falsa), que é o que segura a
+    /// marca acidental no vazio. Esc sai na hora e o arrasto seguinte volta a
+    /// só selecionar. Devolver a ferramenta a `Select` no release (o padrão
+    /// "one-shot" dos leitores) deixa os três arrastos seguintes sem marcar e
+    /// este teste vermelho.
+    #[test]
+    fn mark_tool_stays_armed_across_consecutive_drags() {
+        let mut ready = tool_ready();
+        ready.pages.text[0] = Some(wide_tool_layer());
+        ready.tool = Tool::Mark {
+            kind: AnnotKind::Highlight,
+        };
+        let mut session = Session::Ready(Tabs::single(ready));
+        drag_glyphs(&mut session, 0, 1);
+        drag_glyphs(&mut session, 2, 3);
+        drag_glyphs(&mut session, 4, 6);
+        match &session {
+            Session::Ready(tabs) => {
+                let ready = tabs.active();
+                assert_eq!(ready.annotations.len(), 3, "três arrastos, três marcas");
+                assert_eq!(
+                    ready.tool,
+                    Tool::Mark {
+                        kind: AnnotKind::Highlight
+                    },
+                    "a ferramenta continua armada entre as marcas"
+                );
+            }
+            _ => unreachable!(),
+        }
+        // Arrasto que começa fora dos glifos (abaixo deles) não marca.
+        let page = PageNo::first();
+        apply(
+            &mut session,
+            Message::PointerDown {
+                page,
+                page_pt: [15.0, 40.0],
+                sheet: [0.0, 0.0],
+            },
+        );
+        apply(
+            &mut session,
+            Message::PointerMove {
+                page,
+                page_pt: [55.0, 5.0],
+            },
+        );
+        apply(
+            &mut session,
+            Message::PointerUp {
+                page,
+                page_pt: [55.0, 5.0],
+            },
+        );
+        apply(&mut session, Message::ClosePrintDialog);
+        match &session {
+            Session::Ready(tabs) => {
+                let ready = tabs.active();
+                assert_eq!(
+                    ready.annotations.len(),
+                    3,
+                    "arrasto fora do texto não marca"
+                );
+                assert_eq!(ready.tool, Tool::Select, "Esc sai do Marcador");
+            }
+            _ => unreachable!(),
+        }
+        // Já em Selecionar, o mesmo arrasto não cria mais marcação.
+        drag_glyphs(&mut session, 0, 2);
+        match &session {
+            Session::Ready(tabs) => {
+                assert_eq!(
+                    tabs.active().annotations.len(),
+                    3,
+                    "fora do Marcador não marca"
+                );
+                assert!(tabs.active().selection.is_some(), "o gesto seleciona");
             }
             _ => unreachable!(),
         }
@@ -15648,6 +16076,7 @@ mod tests {
                     mode: ViewMode::Continuous,
                     size,
                     mtime,
+                    hash: None,
                 },
             );
             crate::positions::save_positions(&entries).unwrap();
@@ -15688,6 +16117,7 @@ mod tests {
                     mode: ViewMode::Single,
                     size,
                     mtime,
+                    hash: None,
                 },
             );
             crate::positions::save_positions(&entries).unwrap();
@@ -15734,6 +16164,251 @@ mod tests {
             assert_eq!(ready.view_mode, ViewMode::Single);
         });
         let _ = std::fs::remove_file(&file);
+    }
+
+    /// Raiz isolada de um caso de posição movida: posições, recentes e diários
+    /// próprios, porque toda cópia da fixture tem o mesmo conteúdo e um diário
+    /// de outro teste suprimiria a oferta.
+    fn moved_case<R>(name: &str, f: impl FnOnce(&Path) -> R) -> R {
+        let root =
+            std::env::temp_dir().join(format!("tsuro-session-moved-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let result = crate::browse::with_recents_path(root.join("recents.txt"), || {
+            crate::positions::with_positions_path(root.join("positions.txt"), || {
+                recovery::with_recovery_dir(root.join("recovery"), || f(&root))
+            })
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        result
+    }
+
+    fn copy_pdf(root: &Path, name: &str) -> PathBuf {
+        copy_fixture(root, name, "sumario-folio.pdf")
+    }
+
+    fn copy_fixture(root: &Path, name: &str, fixture: &str) -> PathBuf {
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../public/samples")
+            .join(fixture);
+        let path = root.join(name);
+        std::fs::copy(&src, &path).unwrap();
+        path
+    }
+
+    /// PDF movido: a posição não vem sozinha, mas é oferecida com a origem, e
+    /// o aceite grava a instância nova e aposenta a que sumiu.
+    #[test]
+    fn moved_copy_offers_its_origin_and_migrates_on_accept() {
+        moved_case("migrate", |root| {
+            let origin = copy_pdf(root, "origem.pdf");
+            let mut first = open_like_window(&origin);
+            let page = 3.min(first.page_count().saturating_sub(1));
+            first.visible = PageNo::from_index(page);
+            first.save_position();
+
+            let moved = root.join("movido.pdf");
+            std::fs::rename(&origin, &moved).unwrap();
+
+            let mut reopened = open_like_window(&moved);
+            reopened.restore_position();
+            assert_eq!(reopened.visible.index(), 0, "nada aplicado sem aceite");
+            let offer = reopened
+                .position_offer
+                .as_ref()
+                .expect("conteúdo igual oferece retomada");
+            assert_eq!(offer.candidates.len(), 1);
+            assert_eq!(offer.candidates[0].0, origin);
+            assert_eq!(offer.candidates[0].1.page, page);
+
+            let gen_before = reopened.render_gen;
+            reopened.resume_position(0);
+            assert_eq!(reopened.visible.index(), page, "aceite aplica a página");
+            assert_ne!(
+                reopened.render_gen, gen_before,
+                "aceite reabre a geração: o render da página sai sem outro gesto"
+            );
+            assert!(reopened.position_offer.is_none());
+            let entries = crate::positions::read_positions();
+            assert!(
+                entries.iter().any(|(p, _)| p == &moved),
+                "posição gravada no caminho novo"
+            );
+            assert!(
+                entries.iter().all(|(p, _)| p != &origin),
+                "origem ausente sai da lista"
+            );
+        });
+    }
+
+    /// Duas cópias idênticas vivas mantêm posições independentes; uma terceira
+    /// recebe a lista de candidatas e nada é escolhido sozinho.
+    #[test]
+    fn identical_copies_stay_independent_and_a_third_one_lists_candidates() {
+        moved_case("copies", |root| {
+            let a = copy_pdf(root, "a.pdf");
+            let b = copy_pdf(root, "b.pdf");
+            let mut first = open_like_window(&a);
+            first.visible = PageNo::from_index(2);
+            first.save_position();
+            let mut second = open_like_window(&b);
+            second.visible = PageNo::from_index(5);
+            second.save_position();
+
+            let mut reopened_a = open_like_window(&a);
+            reopened_a.restore_position();
+            assert_eq!(reopened_a.visible.index(), 2, "instância vence o conteúdo");
+            assert!(reopened_a.position_offer.is_none());
+            let mut reopened_b = open_like_window(&b);
+            reopened_b.restore_position();
+            assert_eq!(reopened_b.visible.index(), 5);
+            assert!(reopened_b.position_offer.is_none());
+
+            let c = copy_pdf(root, "c.pdf");
+            let mut third = open_like_window(&c);
+            third.restore_position();
+            assert_eq!(third.visible.index(), 0, "nenhuma escolha silenciosa");
+            let offer = third
+                .position_offer
+                .as_ref()
+                .expect("duas cópias: lista de candidatas");
+            let pages: Vec<u32> = offer.candidates.iter().map(|(_, pos)| pos.page).collect();
+            assert_eq!(pages, vec![5, 2], "mais recente primeiro, sem pré-seleção");
+
+            third.resume_position(1);
+            assert_eq!(third.visible.index(), 2);
+            let entries = crate::positions::read_positions();
+            assert_eq!(entries.len(), 3, "a terceira entra, as duas cópias ficam");
+            assert!(entries.iter().any(|(p, _)| p == &a));
+            assert!(entries.iter().any(|(p, _)| p == &b));
+        });
+    }
+
+    /// Arquivo substituído no mesmo caminho não restaura âncora de outro
+    /// documento, nem ganha oferta: o conteúdo não é o mesmo.
+    #[test]
+    fn replaced_document_restores_no_anchor_and_offers_nothing() {
+        moved_case("replaced", |root| {
+            let doc = copy_pdf(root, "doc.pdf");
+            let mut first = open_like_window(&doc);
+            first.visible = PageNo::from_index(4);
+            first.save_position();
+
+            std::fs::copy(copy_fixture(root, "outro.pdf", "guia-folio.pdf"), &doc).unwrap();
+
+            let mut again = open_like_window(&doc);
+            again.restore_position();
+            assert_eq!(again.visible.index(), 0);
+            assert!(
+                again.position_offer.is_none(),
+                "documento diferente não herda posição"
+            );
+        });
+    }
+
+    /// Cartão de recuperação na abertura adia a oferta de posição: os dois não
+    /// disputam a tela.
+    #[test]
+    fn recovery_card_defers_the_position_offer() {
+        moved_case("defer", |root| {
+            let origin = copy_pdf(root, "origem.pdf");
+            let mut first = open_like_window(&origin);
+            first.visible = PageNo::from_index(2);
+            first.save_position();
+            let moved = root.join("movido.pdf");
+            std::fs::rename(&origin, &moved).unwrap();
+
+            let mut reopened = open_like_window(&moved);
+            reopened.recovery = RecoveryState::Disponivel(Vec::new());
+            reopened.restore_position();
+            assert!(
+                reopened.position_offer.is_none(),
+                "recuperação vem primeiro"
+            );
+        });
+    }
+
+    /// Descartar a oferta (botão ou Esc) deixa a abertura como veio.
+    #[test]
+    fn dismissing_the_offer_keeps_the_opening_as_it_was() {
+        moved_case("dismiss", |root| {
+            let origin = copy_pdf(root, "origem.pdf");
+            let mut first = open_like_window(&origin);
+            first.visible = PageNo::from_index(2);
+            first.save_position();
+            let moved = root.join("movido.pdf");
+            std::fs::rename(&origin, &moved).unwrap();
+
+            let mut reopened = open_like_window(&moved);
+            reopened.restore_position();
+            let mut session = Session::Ready(Tabs::single(reopened));
+            apply(&mut session, Message::PositionDismiss);
+            assert!(active_ready(&session).position_offer.is_none());
+            assert_eq!(active_ready(&session).visible.index(), 0);
+        });
+    }
+
+    /// Aceitar pelo handler reprograma o render e a rolagem da página
+    /// retomada: ela não espera o próximo gesto para sair do placeholder.
+    #[test]
+    fn accepting_the_offer_schedules_the_render_of_the_resumed_page() {
+        moved_case("accept", |root| {
+            let origin = copy_pdf(root, "origem.pdf");
+            let mut first = open_like_window(&origin);
+            first.visible = PageNo::from_index(2);
+            first.view_mode = ViewMode::Continuous;
+            first.save_position();
+            let moved = root.join("movido.pdf");
+            std::fs::rename(&origin, &moved).unwrap();
+
+            let mut reopened = open_like_window(&moved);
+            reopened.restore_position();
+            let offered = reopened.position_offer.as_ref().unwrap().candidates[0]
+                .1
+                .page;
+            let gen_before = reopened.render_gen;
+            let offset_before = reopened.doc_scroll_y;
+            let mut session = Session::Ready(Tabs::single(reopened));
+            apply(&mut session, Message::PositionResume(0));
+
+            let ready = active_ready(&session);
+            assert_eq!(ready.visible.index(), offered, "página da oferta aplicada");
+            assert_eq!(ready.view_mode, ViewMode::Continuous);
+            assert_ne!(
+                ready.render_gen, gen_before,
+                "geração nova: o render da página retomada é pedido agora"
+            );
+            assert_eq!(
+                ready.doc_scroll_y,
+                ready.page_offset(ready.visible),
+                "rolagem ancorada na página retomada"
+            );
+            assert_ne!(ready.doc_scroll_y, offset_before);
+        });
+    }
+
+    /// Esc no cartão equivale a "Começar do início".
+    #[test]
+    fn escape_dismisses_the_offer_without_touching_the_store() {
+        moved_case("esc", |root| {
+            let origin = copy_pdf(root, "origem.pdf");
+            let mut first = open_like_window(&origin);
+            first.visible = PageNo::from_index(2);
+            first.save_position();
+            let moved = root.join("movido.pdf");
+            std::fs::rename(&origin, &moved).unwrap();
+            let before = crate::positions::read_positions();
+
+            let mut reopened = open_like_window(&moved);
+            reopened.restore_position();
+            assert!(reopened.position_offer.is_some());
+            let mut session = Session::Ready(Tabs::single(reopened));
+            apply(&mut session, Message::ClosePrintDialog);
+            assert!(active_ready(&session).position_offer.is_none());
+            assert_eq!(active_ready(&session).visible.index(), 0);
+            let after = crate::positions::read_positions();
+            assert_eq!(after.len(), before.len(), "Esc não migra nem apaga");
+        });
     }
 
     /// Smoke de estado (fixture real): navegar até a última página, fechar e
@@ -16820,6 +17495,108 @@ mod tests {
 
         ready.navigate_to(PageNo::from_index(0));
         assert_eq!(ready.page_input(), "1");
+    }
+
+    /// Rótulos montados à mão sobre um documento real de 16 páginas (o guia
+    /// tem duas): a extração do Pdfium tem teste próprio no `engine`.
+    fn labeled_ready(entries: &[Option<&str>]) -> Option<Ready> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../public/samples/sumario-folio.pdf");
+        let bytes = std::fs::read(&path).ok()?;
+        let mut ready =
+            Document::from_bytes(OpenSource::Path(path), Arc::<[u8]>::from(bytes)).ok()?;
+        let labels = entries
+            .iter()
+            .take(ready.page_count() as usize)
+            .map(|entry| entry.map(str::to_string))
+            .collect();
+        ready.labels = PageLabels::from_labels(labels);
+        ready.lang = Lang::Pt;
+        // Posição restaurada por outra execução não pode mover o alvo do teste.
+        ready.visible = PageNo::first();
+        ready.sync_page_input();
+        Some(ready)
+    }
+
+    #[test]
+    fn page_submit_takes_a_pdf_label_and_shows_both_positions() {
+        let Some(mut ready) = labeled_ready(&[Some("capa"), Some("i"), Some("ii")]) else {
+            return;
+        };
+        if ready.page_count() < 3 {
+            return;
+        }
+        ready.page_input = "ii".into();
+        ready.submit_page_input();
+        assert_eq!(ready.visible.index(), 2, "o rótulo leva à página certa");
+        // Nunca o índice 0-based: o campo fica na posição física em base 1 e
+        // o rótulo aparece ao lado.
+        assert_eq!(ready.page_input(), "3");
+        assert_eq!(ready.page_label(ready.visible), Some("ii"));
+        assert_eq!(ready.page_title(ready.visible), "ii · 3");
+    }
+
+    #[test]
+    fn repeated_label_lists_physical_candidates_without_jumping() {
+        let Some(mut ready) = labeled_ready(&[Some("i"), Some("i")]) else {
+            return;
+        };
+        if ready.page_count() < 2 {
+            return;
+        }
+        ready.page_input = "i".into();
+        ready.submit_page_input();
+        assert_eq!(
+            ready.visible.index(),
+            0,
+            "rótulo repetido não escolhe sozinho"
+        );
+        assert_eq!(ready.page_input(), "1");
+        let status = ready.save_status.clone().expect("aviso com os candidatos");
+        assert!(status.contains("1, 2"), "{status}");
+        assert!(status.contains("p1"), "{status}");
+        // A escolha explícita chega.
+        ready.page_input = "p2".into();
+        ready.submit_page_input();
+        assert_eq!(ready.visible.index(), 1);
+    }
+
+    #[test]
+    fn ambiguous_numeric_query_names_both_readings_before_jumping() {
+        let Some(mut ready) = labeled_ready(&[Some("3"), None, None, None]) else {
+            return;
+        };
+        if ready.page_count() < 4 {
+            return;
+        }
+        ready.page_input = "3".into();
+        ready.submit_page_input();
+        assert_eq!(ready.visible.index(), 0, "consulta ambígua não salta");
+        let status = ready.save_status.clone().expect("as duas leituras");
+        assert!(status.contains("p3"), "{status}");
+        assert!(status.contains("l3"), "{status}");
+        // Prefixo resolve cada leitura.
+        ready.page_input = "l3".into();
+        ready.submit_page_input();
+        assert_eq!(ready.visible.index(), 0);
+        ready.page_input = "p3".into();
+        ready.submit_page_input();
+        assert_eq!(ready.visible.index(), 2);
+    }
+
+    #[test]
+    fn document_without_labels_keeps_base_one_positions() {
+        let Some(mut ready) = labeled_ready(&[None, None, None]) else {
+            return;
+        };
+        if ready.page_count() < 3 {
+            return;
+        }
+        ready.page_input = "2".into();
+        ready.submit_page_input();
+        assert_eq!(ready.visible.index(), 1);
+        assert_eq!(ready.page_label(ready.visible), None);
+        assert_eq!(ready.page_title(ready.visible), "2");
     }
 
     #[test]

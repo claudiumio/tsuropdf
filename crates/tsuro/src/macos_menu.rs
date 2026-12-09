@@ -64,6 +64,11 @@ const EDIT: &[Item] = &[
         separator_before: false,
     },
     Item {
+        label: ("Copiar como parágrafo", "Copy as paragraph"),
+        message: || Message::CopyParagraph,
+        separator_before: false,
+    },
+    Item {
         label: (
             "Copiar destaques como Markdown",
             "Copy highlights as Markdown",

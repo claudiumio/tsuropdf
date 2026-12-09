@@ -3,6 +3,7 @@ pub mod browse;
 pub mod font;
 pub mod i18n;
 pub mod kiri;
+pub mod labels;
 pub mod page;
 pub mod positions;
 pub mod prefs;
@@ -11,6 +12,8 @@ pub mod session;
 pub mod ui;
 pub mod view;
 
+pub(crate) mod content;
+pub(crate) mod copy;
 pub(crate) mod engine;
 pub(crate) mod io_atomic;
 pub(crate) mod legacy;

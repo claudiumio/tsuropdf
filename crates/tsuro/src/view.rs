@@ -344,6 +344,9 @@ pub fn chrome(session: &Session, theme: Theme, lang: Lang) -> Element<'_, Messag
     } else if tabs.home().is_none() && tabs.recovery_prompt() {
         // Cartão de recuperação (#128): aparece na abertura, antes da paleta.
         recovery_layer(tabs.active(), t)
+    } else if tabs.home().is_none() && tabs.position_offer.is_some() {
+        // Retomada por conteúdo (#140): o arquivo abriu, a posição espera escolha.
+        position_layer(tabs.active(), t)
     } else if let Some(palette) = palette {
         palette_layer(palette, t)
     } else if let Some(dialog) = tabs.print_dialog.as_ref() {
@@ -807,62 +810,85 @@ fn pager_v_pad(body: &kiri::TextStyle) -> f32 {
 fn pager_pill(ready: &Ready, t: Tokens) -> Element<'_, Message> {
     let n = ready.page_count().max(1);
     let body = kiri::text_style(kiri::TextKind::Body, false);
-    let geo = pager_geometry_for(n, kiri::Metrics::current());
+    let metrics = kiri::Metrics::current();
+    let geo = pager_geometry_for(n, metrics);
+    let field_w = pager_field_width(n, ready.labels.longest_chars(), metrics);
     let line_h = pager_pill_height();
     // O mesmo respiro nos dois lados: o centro do texto é o centro da linha.
     let v_pad = pager_v_pad(&body);
-    container(
-        row![
-            tip(
-                t,
-                text_input(t.lang.pick("Página", "Page"), ready.page_input())
-                    .id(page_input_id())
-                    .on_input(Message::PageInput)
-                    .on_submit(Message::PageSubmit)
-                    .style(kiri::bar_input_style(t))
-                    .font(crate::font::inter(font::Weight::Normal))
-                    .size(body.size)
-                    .line_height(body.line_height)
-                    .align_x(Alignment::Center)
-                    .padding(Padding {
-                        top: v_pad,
-                        right: geo.field_h_pad,
-                        bottom: v_pad,
-                        left: geo.field_h_pad,
-                    })
-                    .width(Length::Fixed(geo.field_w)),
-                t.lang.pick(
-                    "Ir para página (Enter confirma)",
-                    "Go to page (Enter confirms)"
-                ),
-                Position::Bottom
-            ),
-            text(format!("/{n}"))
+    let hint = if ready.labels.has_any() {
+        t.lang.pick(
+            "Ir para página: posição física, rótulo do PDF, ou p/l antes do número (Enter confirma)",
+            "Go to page: physical position, PDF label, or p/l before the number (Enter confirms)",
+        )
+    } else {
+        t.lang.pick(
+            "Ir para página (Enter confirma)",
+            "Go to page (Enter confirms)",
+        )
+    };
+    let mut line = row![
+        tip(
+            t,
+            text_input(t.lang.pick("Página", "Page"), ready.page_input())
+                .id(page_input_id())
+                .on_input(Message::PageInput)
+                .on_submit(Message::PageSubmit)
+                .style(kiri::bar_input_style(t))
+                .font(crate::font::inter(font::Weight::Normal))
+                .size(body.size)
+                .line_height(body.line_height)
+                .align_x(Alignment::Center)
+                .padding(Padding {
+                    top: v_pad,
+                    right: geo.field_h_pad,
+                    bottom: v_pad,
+                    left: geo.field_h_pad,
+                })
+                .width(Length::Fixed(field_w)),
+            hint,
+            Position::Bottom
+        ),
+        text(format!("/{n}"))
+            .size(body.size)
+            .line_height(body.line_height)
+            .font(crate::font::inter(font::Weight::Normal))
+            .color(t.muted)
+            .height(Length::Fixed(line_h))
+            .align_y(Alignment::Center),
+    ];
+    // Rótulo do PDF ao lado da posição física: os dois visíveis, o campo
+    // continua sendo a posição em base 1 (F-NAV-02).
+    if let Some(label) = ready.page_label(ready.visible) {
+        line = line.push(
+            text(label)
                 .size(body.size)
                 .line_height(body.line_height)
                 .font(crate::font::inter(font::Weight::Normal))
                 .color(t.muted)
                 .height(Length::Fixed(line_h))
                 .align_y(Alignment::Center),
-            Space::with_width(Length::Fixed(geo.outer_gap)),
-            segmented(
-                t,
-                SegVariant::Pill,
-                vec![
-                    SegmentItem::icon("chevron-left")
-                        .tone(Tone::Accent)
-                        .tooltip(t.lang.pick("Página anterior", "Previous page"))
-                        .on_press_maybe(pager_message(n, ready.visible, false)),
-                    SegmentItem::icon("chevron-right")
-                        .tone(Tone::Accent)
-                        .tooltip(t.lang.pick("Próxima página", "Next page"))
-                        .on_press_maybe(pager_message(n, ready.visible, true)),
-                ],
-            )
-            .view(),
-        ]
-        .spacing(geo.inner_gap)
-        .align_y(Alignment::Center),
+        );
+    }
+    container(
+        line.push(Space::with_width(Length::Fixed(geo.outer_gap)))
+            .push(
+                segmented(
+                    t,
+                    SegVariant::Pill,
+                    vec![
+                        SegmentItem::icon("chevron-left")
+                            .tone(Tone::Accent)
+                            .tooltip(t.lang.pick("Página anterior", "Previous page"))
+                            .on_press_maybe(pager_message(n, ready.visible, false)),
+                        SegmentItem::icon("chevron-right")
+                            .tone(Tone::Accent)
+                            .tooltip(t.lang.pick("Próxima página", "Next page"))
+                            .on_press_maybe(pager_message(n, ready.visible, true)),
+                    ],
+                )
+                .view(),
+            ),
     )
     // A linha do conteúdo mais nada: o segmento ‹ › já tem o próprio trilho de
     // 2 px e a pílula o abraça. A altura sai de `pager_pill_height`.
@@ -2939,6 +2965,111 @@ fn recovery_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
         .style(kiri::sheet_style(t))
         .into()
 }
+
+/// Retomada por conteúdo (#140): cópias conhecidas do mesmo PDF têm posição.
+/// Modal como o de recuperação — o documento já abriu, a escolha vem antes.
+fn position_layer(ready: &Ready, t: Tokens) -> Element<'static, Message> {
+    let dim = container(Space::with_width(Length::Fill))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(kiri::scrim())),
+            ..container::Style::default()
+        });
+    let card = container(mouse_area(position_card(ready, t)).on_press(Message::PrintNop))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center);
+    stack![mouse_area(dim).on_press(Message::PositionDismiss), card].into()
+}
+
+fn position_card(ready: &Ready, t: Tokens) -> Element<'static, Message> {
+    let lang = t.lang;
+    let Some(offer) = ready.position_offer.as_ref() else {
+        return Space::new(Length::Shrink, Length::Shrink).into();
+    };
+    let mut body =
+        column![text(lang.pick("Retomar a leitura?", "Resume reading?")).size(16)].spacing(12);
+    let start_over = lang.pick("Começar do início", "Start from the beginning");
+    let mut buttons = row![Space::with_width(Length::Fill)]
+        .spacing(8)
+        .align_y(Alignment::Center);
+    if let [(path, pos)] = offer.candidates.as_slice() {
+        let page = pos.page + 1;
+        body = body.push(
+            text(format!(
+                "{} {} · {} {page}",
+                lang.pick("Esta cópia é igual à de", "This copy matches"),
+                path.display(),
+                lang.pick("Retomar na página", "Resume at page"),
+            ))
+            .size(13),
+        );
+        buttons = buttons.push(
+            button(text(start_over).size(13))
+                .padding(Padding::from([8, 12]))
+                .style(kiri::hud_ghost_style(t))
+                .on_press(Message::PositionDismiss),
+        );
+        buttons = buttons.push(
+            button(
+                text(format!(
+                    "{} {page}",
+                    lang.pick("Retomar na página", "Resume at page")
+                ))
+                .size(13),
+            )
+            .padding(Padding::from([8, 12]))
+            .style(kiri::hud_primary_style(t))
+            .on_press(Message::PositionResume(0)),
+        );
+    } else {
+        body = body.push(
+            text(lang.pick(
+                "Cópias conhecidas deste arquivo têm posições diferentes. Escolha uma.",
+                "Known copies of this file have different positions. Pick one.",
+            ))
+            .size(13),
+        );
+        for (index, (path, pos)) in offer
+            .candidates
+            .iter()
+            .take(POSITION_CANDIDATES)
+            .enumerate()
+        {
+            body = body.push(
+                button(
+                    text(format!(
+                        "{} — {} {}",
+                        path.display(),
+                        lang.pick("página", "page"),
+                        pos.page + 1
+                    ))
+                    .size(12),
+                )
+                .width(Length::Fill)
+                .padding(Padding::from([8, 12]))
+                .style(kiri::hud_ghost_style(t))
+                .on_press(Message::PositionResume(index)),
+            );
+        }
+        buttons = buttons.push(
+            button(text(start_over).size(13))
+                .padding(Padding::from([8, 12]))
+                .style(kiri::hud_ghost_style(t))
+                .on_press(Message::PositionDismiss),
+        );
+    }
+    container(body.push(buttons))
+        .width(Length::Fixed(440.0))
+        .padding(16)
+        .style(kiri::sheet_style(t))
+        .into()
+}
+
+/// Candidatos listados no cartão de retomada; o resto fica de fora da lista.
+const POSITION_CANDIDATES: usize = 5;
 
 /// Falha de gravação do diário: aviso na faixa do documento, memória intacta.
 fn recovery_failed_row(t: Tokens) -> Element<'static, Message> {
@@ -5275,7 +5406,7 @@ fn thumbs_tab(ready: &Ready, t: Tokens) -> Element<'_, Message> {
                         container(container(preview).style(kiri::panel_thumb_frame_style(t)),)
                             .padding(2)
                             .style(kiri::panel_thumb_style(t, active)),
-                        text(format!("{}", i + 1))
+                        text(ready.page_title(page))
                             .size(10)
                             .font(crate::font::inter(font::Weight::Normal))
                             .color(if active { t.accent } else { t.muted }),
@@ -6545,6 +6676,10 @@ fn failed<'a>(source: &'a OpenSource, message: &'a str, t: Tokens) -> Element<'a
 /// maior dígito para o par não pular quando o número muda.
 const PAGER_DIGIT_W: f32 = 8.4;
 
+/// Teto de caracteres do rótulo no campo do pager: `xii`, `A-12` e `capa`
+/// cabem; um prefixo de 200 chars não muda a faixa.
+const PAGER_LABEL_CHARS: usize = 4;
+
 /// Folga do campo além do dígito mais largo, em px. Sem ela, em documento
 /// de um dígito o caret termina colado na borda direita do campo.
 const PAGER_CARET_CLEARANCE: f32 = 1.0;
@@ -6569,6 +6704,21 @@ struct PagerGeometry {
     pill_h_pad: f32,
 }
 
+/// Largura do campo do pager. Sem rótulos no PDF é a dos dígitos do total;
+/// com rótulos o campo também recebe texto digitado, então cabe o maior
+/// rótulo — até `PAGER_LABEL_CHARS`, para um prefixo absurdo não empurrar a
+/// faixa.
+fn pager_field_width(pages: u32, label_chars: usize, metrics: kiri::Metrics) -> f32 {
+    let geo = pager_geometry_for(pages, metrics);
+    let chars = label_chars.min(PAGER_LABEL_CHARS);
+    if chars == 0 {
+        return geo.field_w;
+    }
+    let digits = pages.to_string().len();
+    let chars = chars.max(digits) as f32;
+    PAGER_DIGIT_W * chars + PAGER_CARET_CLEARANCE + 2.0 * geo.field_h_pad
+}
+
 fn pager_geometry_for(pages: u32, metrics: kiri::Metrics) -> PagerGeometry {
     let spec = segmented::spec(SegVariant::Pill, crate::ui::Size::Regular, metrics);
     let digits = pages.to_string().len() as f32;
@@ -6585,8 +6735,8 @@ fn pager_geometry_for(pages: u32, metrics: kiri::Metrics) -> PagerGeometry {
 mod tests {
     use super::{
         annot_row_visible, annot_swatch_target, chrome_rows, command_row_height, dot_alpha,
-        outline_title, pager_geometry_for, pager_pill_height, pager_text_box, pager_v_pad,
-        print_layout, settings_anchor, settings_column_width, settings_group_height,
+        outline_title, pager_field_width, pager_geometry_for, pager_pill_height, pager_text_box,
+        pager_v_pad, print_layout, settings_anchor, settings_column_width, settings_group_height,
         settings_groups, swatch_spec, sweep_x, sweep_x_eased, tool_group_width, SettingsControl,
         SettingsRowSpec, SwatchInherit, ANNOT_CHIP, ANNOT_CHIP_PAD, ANNOT_ROW_MIN_WIDTH,
         INHERIT_DIAGONAL, INHERIT_OUTLINE, LOADING_BAR_W, LOADING_SEG_W, LOADING_STEPS,
@@ -7021,6 +7171,28 @@ mod tests {
         assert!(annot_swatch_target() >= 24.0);
         assert_eq!(annot_swatch_target(), ANNOT_CHIP + 2.0 * ANNOT_CHIP_PAD);
         assert!(inherit.chip + 2.0 * ANNOT_CHIP_PAD <= annot_swatch_target());
+    }
+
+    /// Com rótulos (`/PageLabels`) o campo do pager também recebe texto, então
+    /// cabe o maior rótulo — até o teto de 4 caracteres. Sem rótulos a
+    /// geometria é exatamente a de antes (F-NAV-02).
+    #[test]
+    fn the_pager_field_widens_only_for_labeled_documents() {
+        let metrics = crate::kiri::Metrics::for_platform(crate::kiri::Platform::MacOs);
+        let plain = pager_geometry_for(16, metrics).field_w;
+        assert_eq!(pager_field_width(16, 0, metrics), plain);
+        // Um caractere a mais que os dígitos do total vale um dígito.
+        assert!((pager_field_width(16, 3, metrics) - (plain + 8.4)).abs() < 0.01);
+        // Teto: prefixo longo não empurra a faixa além do teto.
+        assert_eq!(
+            pager_field_width(16, 200, metrics),
+            pager_field_width(16, super::PAGER_LABEL_CHARS, metrics)
+        );
+        // Rótulo curto com total de três dígitos: o campo não encolhe.
+        assert_eq!(
+            pager_field_width(900, 1, metrics),
+            pager_geometry_for(900, metrics).field_w
+        );
     }
 
     /// O par `X /N` é uma unidade tipográfica: o campo reserva só os dígitos
