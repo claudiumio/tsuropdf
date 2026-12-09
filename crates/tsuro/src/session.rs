@@ -9440,8 +9440,10 @@ impl Ready {
     /// histórico): o Voltar não pode saltar para conteúdo trocado (F-NAV-01).
     fn report_invalid_origin(&mut self, origin: u32) {
         self.save_status = Some(match self.lang {
-            Lang::Pt => format!("A página {origin} de origem não existe mais neste documento."),
-            Lang::En => format!("The page {origin} you came from is no longer in this document."),
+            Lang::Pt => {
+                format!("Retorno à página {origin} indisponível: o documento foi recarregado.")
+            }
+            Lang::En => format!("Return to page {origin} unavailable: the document was reloaded."),
         });
     }
 
@@ -11490,17 +11492,20 @@ mod tests {
                 Some(1),
                 "a pílula nomeia a página de origem (1-based)"
             );
-            // No destino o leitor muda de contexto: o retorno devolve o da
-            // origem, não o de agora.
+            // No destino o leitor muda de contexto (zoom, modo, rotação,
+            // rolagem): o retorno devolve o da origem, não o de agora.
             ready.zoom = Zoom::Manual(ZoomFactor::new(2.0));
+            ready.view_mode = ViewMode::Single;
             ready.view_rotation = 0;
             ready.doc_scroll_y = ready.page_offset(ready.visible);
+            ready.doc_scroll_x = 33.0;
             ready.history_go(false);
             assert_eq!(ready.visible, PageNo::first());
             assert_eq!(ready.view_mode, ViewMode::Continuous);
             assert_eq!(zoom_factor(&ready), 1.25);
             assert_eq!(ready.view_rotation, 2);
             assert_eq!(ready.doc_scroll_y, 480.0);
+            assert_eq!(ready.doc_scroll_x, 0.0);
             assert_eq!(ready.history.len(), 2, "voltar não empilha");
             assert!(!ready.can_history_back());
         });
@@ -11767,6 +11772,38 @@ mod tests {
     /// faixa deixa de receber os dois widgets do segmento (fio + anotar); em
     /// 880 ainda recebe. Mutar o `if` da dobra para sempre verdadeiro quebra
     /// este teste.
+    /// A pílula transitória ocupa a faixa só enquanto existe: um salto a
+    /// acrescenta (fio + pílula) e o fim dos tiques a devolve ao lugar
+    /// (F-NAV-01), sem sobrar espaço reservado.
+    #[test]
+    fn back_hint_takes_a_slot_only_while_it_lives() {
+        let Some(mut ready) = sample_ready() else {
+            return;
+        };
+        if ready.page_count() < 3 {
+            return;
+        }
+        let t = Tokens::for_theme(Theme::Dark, Lang::Pt);
+        ready.viewport = Viewport {
+            width: 966.0,
+            height: 700.0,
+        };
+        let bare = crate::view::command_row_left(&ready, t).len();
+        ready.history.reset(ready.live_entry());
+        ready.navigate_to(PageNo::from_index(2));
+        assert!(ready.back_hint.is_some());
+        assert_eq!(
+            crate::view::command_row_left(&ready, t).len(),
+            bare + 2,
+            "fio + pílula Voltar"
+        );
+        for _ in 0..BACK_HINT_TICKS {
+            ready.back_hint_tick();
+        }
+        assert!(ready.back_hint.is_none(), "os tiques acabam com a pílula");
+        assert_eq!(crate::view::command_row_left(&ready, t).len(), bare);
+    }
+
     #[test]
     fn command_row_folds_annotation_below_the_breakpoint() {
         let Some(mut ready) = sample_ready() else {
@@ -12516,6 +12553,18 @@ mod tests {
             Status::Ignored
         )
         .is_none());
+        // Com campo focado o iced captura a seta e o atalho sai de cena em
+        // vez de brigar com o cursor do texto: o histórico não pega foco de
+        // ninguém, e um campo focado continua sendo um campo focado.
+        assert!(keyboard_message(Key::Named(Named::ArrowLeft), hist, Status::Captured).is_none());
+    }
+
+    /// A pílula Voltar nunca rouba foco: o tique dela é do app (não conta
+    /// como entrada do usuário) e o cursor sobre ela é entrada de verdade.
+    #[test]
+    fn back_hint_ticks_do_not_count_as_user_focus_input() {
+        assert!(the_app_sent_it(&Message::BackHintTick));
+        assert!(!the_app_sent_it(&Message::BackHintHover(true)));
     }
 
     #[test]
@@ -19859,12 +19908,16 @@ mod tests {
         let Some(mut old) = sample_ready() else {
             return;
         };
-        let Some(fresh) = sample_ready() else {
+        let Some(mut fresh) = sample_ready() else {
             return;
         };
         if old.page_count() < 2 {
             return;
         }
+        // O arquivo novo é menor: a origem do retorno sai do documento.
+        fresh.pages.total = 1;
+        fresh.pages.media.truncate(1);
+        fresh.pages.text.truncate(1);
         let last = PageNo::from_index(old.page_count() - 1);
         old.history.reset(old.live_entry());
         old.navigate_to(last);
