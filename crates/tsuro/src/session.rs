@@ -10048,6 +10048,7 @@ pub(crate) mod bench {
         height: f32,
         factor: f32,
         dpr: f32,
+        scroll_y: f32,
         tile: bool,
         reps: usize,
     ) -> Option<Frame> {
@@ -10056,6 +10057,7 @@ pub(crate) mod bench {
         ready.viewport = crate::page::Viewport { width, height };
         ready.render_scale = dpr;
         ready.zoom = super::Zoom::Manual(super::ZoomFactor::new(factor));
+        ready.doc_scroll_y = scroll_y;
         let page = ready.visible;
         let scale = ready.page_scale(page);
         let region = ready.visible_region(page, scale, 0);

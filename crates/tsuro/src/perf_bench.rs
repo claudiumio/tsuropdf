@@ -463,8 +463,9 @@ fn bench_session_frame(name: &str, path: &Path, engine: &PdfiumEngine) {
     ] {
         // No Retina a 8× CSS a página inteira estoura o teto de bitmap e não
         // existe caminho "antes": a linha sai UNAVAILABLE, que é o ponto.
-        let full = crate::session::bench::visible_frame(path, w, h, factor, dpr, false, 2);
-        let Some(tile) = crate::session::bench::visible_frame(path, w, h, factor, dpr, true, 3)
+        let full = crate::session::bench::visible_frame(path, w, h, factor, dpr, 0.0, false, 2);
+        let Some(tile) =
+            crate::session::bench::visible_frame(path, w, h, factor, dpr, 0.0, true, 3)
         else {
             continue;
         };
@@ -488,7 +489,18 @@ fn bench_session_frame(name: &str, path: &Path, engine: &PdfiumEngine) {
     // segundo plano pesado (prévia a 8×) já na worker.
     let scale = Scale::from_factor(8.0);
     let page = PageNo::first();
-    let Some(region) = crate::session::bench::visible_frame(path, w, h, 8.0, 1.0, true, 1)
+    // Meio da página: o recorte do topo é o menor possível (as margens ficam
+    // presas na borda); no meio ele tem a moldura inteira mais as duas folgas.
+    if let Some(mid) = crate::session::bench::visible_frame(path, w, h, 8.0, 2.0, 4_000.0, true, 3)
+    {
+        let (rw, rh) = mid.region.map(|r| (r.width, r.height)).unwrap_or((0, 0));
+        println!(
+            "bench,{name},session_frame_8x_dpr2_mid,tile_ms={:.1},tile_mib={:.1},region={rw}x{rh}",
+            mid.mean_ms,
+            mid.bytes as f64 / 1_048_576.0
+        );
+    }
+    let Some(region) = crate::session::bench::visible_frame(path, w, h, 8.0, 1.0, 0.0, true, 1)
         .and_then(|frame| frame.region)
     else {
         return;
