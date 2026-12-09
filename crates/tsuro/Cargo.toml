@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 tsuro-sign = { path = "../tsuro-sign" }
 iced = { version = "0.13", features = ["image", "svg", "tokio", "canvas", "advanced"] }
-pdfium-render = "0.8"
+pdfium-render = "0.9"
 rfd = "0.15"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "rt"] }

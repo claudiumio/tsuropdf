@@ -8,7 +8,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP="$ROOT/dist/TsuruPDF.app"
-PDFIUM_RELEASE="chromium/8044"
+PDFIUM_RELEASE="chromium/8179"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/crates/tsuro/Cargo.toml" | head -1)"
 TRIPLE="aarch64-apple-darwin"
 DMG="$ROOT/dist/TsuruPDF-${VERSION}-${TRIPLE}.dmg"

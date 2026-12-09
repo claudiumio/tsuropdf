@@ -245,10 +245,24 @@ fn next_char_boundary(s: &str, i: usize) -> usize {
     }
 }
 
+/// Recorte da página em pixels na escala do render, com a rotação já
+/// aplicada — o mesmo espaço do alvo de uma página inteira.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelRect {
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct PageSurface {
     pub bitmap: Bitmap,
     pub scale: Scale,
+    /// Região da página que este bitmap cobre, em px na mesma escala: `None` é
+    /// a página inteira. Um recorte que começa em `(0, 0)` continua sendo
+    /// recorte — a origem sozinha não diz se o bitmap chega ao fim da página.
+    pub region: Option<PixelRect>,
 }
 
 /// Item de sumário (outline) do documento.
@@ -277,6 +291,20 @@ pub trait PageEngine: Send + Sync {
     fn media(&self, page: PageNo) -> Result<MediaBox, EngineError>;
 
     fn render(&self, page: PageNo, scale: Scale, rotation: u8) -> Result<PageSurface, EngineError>;
+
+    /// Só a região pedida, no espaço da página cheia nesta escala: o resto
+    /// não é rasterizado nem ocupa memória. O padrão ignora o recorte, para
+    /// motor que ainda não sabe recortar.
+    fn render_region(
+        &self,
+        page: PageNo,
+        scale: Scale,
+        rotation: u8,
+        region: PixelRect,
+    ) -> Result<PageSurface, EngineError> {
+        let _ = region;
+        self.render(page, scale, rotation)
+    }
 
     /// Mesmo render, marcado como segundo plano: entra na fila atrás do que
     /// está na tela. O padrão é o render comum, para motores que não têm fila.

@@ -16,7 +16,7 @@ Antes de propor ou implementar uma mudança, pergunte: isso deixa ler, anotar, m
 
 ## Stack
 
-Rust edition 2021, stable toolchain (`rust-toolchain.toml`). Viewer: `iced 0.13` + `pdfium-render 0.8` (needs `libpdfium.dylib` at runtime — `PDFIUM_MISSING` in `engine.rs`).
+Rust edition 2021, stable toolchain (`rust-toolchain.toml`). Viewer: `iced 0.13` + `pdfium-render 0.9` (needs `libpdfium.dylib` at runtime, pdfium `chromium/8179` — `PDFIUM_MISSING` in `engine.rs`).
 
 ## Commands (exact)
 

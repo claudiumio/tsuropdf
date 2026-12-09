@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::engine::PdfiumEngine;
-use crate::page::{Bitmap, EngineError, PageEngine, PageNo, PageSurface, Scale};
+use crate::page::{Bitmap, EngineError, PageEngine, PageNo, PageSurface, PixelRect, Scale};
 
 fn fixtures() -> Vec<PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../public/samples");
@@ -297,7 +297,8 @@ fn bench_multiply_highlights(name: &str, engine: &PdfiumEngine) {
     for _ in 0..3 {
         let mut bitmap = surface.bitmap.clone();
         let start = Instant::now();
-        crate::session::multiply_highlights(&mut bitmap, media, 0, &inks);
+        let page_px = (bitmap.width, bitmap.height);
+        crate::session::multiply_highlights(&mut bitmap, media, 0, &inks, page_px, (0, 0));
         samples.push(start.elapsed());
     }
     line(name, "multiply_highlights_2x", stats(&samples));
@@ -407,6 +408,162 @@ fn bench_priority_latency(name: &str, engine: &PdfiumEngine) {
     }
 }
 
+/// Zoom alto: a página inteira contra um recorte do tamanho de uma tela
+/// (1600×1000) no meio da página. É o que o recorte por tile compra — o resto
+/// da página deixa de ser rasterizado e de ocupar memória.
+fn bench_high_zoom(name: &str, engine: &PdfiumEngine) {
+    let page = PageNo::first();
+    let region = PixelRect {
+        left: 400,
+        top: 900,
+        width: 1600,
+        height: 1000,
+    };
+    for factor in [4.0f32, 6.0, 8.0] {
+        let scale = Scale::from_factor(factor);
+        let mut full = Vec::new();
+        let mut full_mib = 0.0;
+        for _ in 0..2 {
+            let start = Instant::now();
+            if let Ok(surface) = engine.render(page, scale, 0) {
+                full.push(start.elapsed());
+                full_mib = surface.bitmap.rgba.len() as f64 / 1_048_576.0;
+            }
+        }
+        let mut tile = Vec::new();
+        let mut tile_mib = 0.0;
+        for _ in 0..3 {
+            let start = Instant::now();
+            if let Ok(surface) = engine.render_region(page, scale, 0, region) {
+                tile.push(start.elapsed());
+                tile_mib = surface.bitmap.rgba.len() as f64 / 1_048_576.0;
+            }
+        }
+        println!(
+            "bench,{name},high_zoom_{factor}x,full_ms={:.1},full_mib={full_mib:.1},tile_ms={:.1},tile_mib={tile_mib:.1}",
+            stats(&full).mean,
+            stats(&tile).mean
+        );
+    }
+}
+
+/// O quadro que a sessão pede de verdade com zoom alto: a região calculada por
+/// `visible_region` (não um recorte sintético) contra a página inteira na mesma
+/// escala, e o visível esperando atrás de um 8× de segundo plano na worker.
+fn bench_session_frame(name: &str, path: &Path, engine: &PdfiumEngine) {
+    let (w, h) = (1600.0f32, 1000.0f32);
+    // DPR 1 e DPR 2: no Retina a 8× CSS já é escala 16, e a página virtual passa
+    // do teto de 64 MP — o caso que o recorte passou a atender.
+    for (factor, dpr) in [
+        (4.0f32, 1.0f32),
+        (6.0, 1.0),
+        (8.0, 1.0),
+        (4.0, 2.0),
+        (8.0, 2.0),
+    ] {
+        let frame = |tile: bool, scroll_y: f32, reps: usize| {
+            crate::session::bench::visible_frame(crate::session::bench::FrameSpec {
+                path,
+                width: w,
+                height: h,
+                factor,
+                dpr,
+                scroll_y,
+                tile,
+                reps,
+            })
+        };
+        // No Retina a 8× CSS a página inteira estoura o teto de bitmap e não
+        // existe caminho "antes": a linha sai UNAVAILABLE, que é o ponto.
+        let full = frame(false, 0.0, 2);
+        let Some(tile) = frame(true, 0.0, 3) else {
+            continue;
+        };
+        let (rw, rh) = tile.region.map(|r| (r.width, r.height)).unwrap_or((0, 0));
+        let (full_ms, full_mib) = full.map_or_else(
+            || ("UNAVAILABLE".to_string(), "UNAVAILABLE".to_string()),
+            |full| {
+                (
+                    format!("{:.1}", full.mean_ms),
+                    format!("{:.1}", full.bytes as f64 / 1_048_576.0),
+                )
+            },
+        );
+        println!(
+            "bench,{name},session_frame_{factor}x_dpr{dpr},full_ms={full_ms},full_mib={full_mib},tile_ms={:.1},tile_mib={:.1},region={rw}x{rh}",
+            tile.mean_ms,
+            tile.bytes as f64 / 1_048_576.0
+        );
+    }
+    // A troca que o usuário sente: o render visível atrás de um trabalho de
+    // segundo plano pesado (prévia a 8×) já na worker.
+    let scale = Scale::from_factor(8.0);
+    let page = PageNo::first();
+    // Meio da página: o recorte do topo é o menor possível (as margens ficam
+    // presas na borda); no meio ele tem a moldura inteira mais as duas folgas.
+    if let Some(mid) = crate::session::bench::visible_frame(crate::session::bench::FrameSpec {
+        path,
+        width: w,
+        height: h,
+        factor: 8.0,
+        dpr: 2.0,
+        scroll_y: 4_000.0,
+        tile: true,
+        reps: 3,
+    }) {
+        let (rw, rh) = mid.region.map(|r| (r.width, r.height)).unwrap_or((0, 0));
+        println!(
+            "bench,{name},session_frame_8x_dpr2_mid,tile_ms={:.1},tile_mib={:.1},region={rw}x{rh}",
+            mid.mean_ms,
+            mid.bytes as f64 / 1_048_576.0
+        );
+    }
+    let Some(region) = crate::session::bench::visible_frame(crate::session::bench::FrameSpec {
+        path,
+        width: w,
+        height: h,
+        factor: 8.0,
+        dpr: 1.0,
+        scroll_y: 0.0,
+        tile: true,
+        reps: 1,
+    })
+    .and_then(|frame| frame.region) else {
+        return;
+    };
+    let mut behind = Vec::new();
+    for _ in 0..3 {
+        let heavy = engine.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = heavy.render_background(page, scale, 0);
+        });
+        std::thread::sleep(Duration::from_millis(2));
+        let start = Instant::now();
+        let _ = engine.render_region(page, scale, 0, region);
+        behind.push(start.elapsed());
+        let _ = handle.join();
+    }
+    line_extra(
+        name,
+        "session_visible_behind_8x_tile",
+        stats(&behind),
+        &format!("region={}x{}", region.width, region.height),
+    );
+    let mut behind = Vec::new();
+    for _ in 0..3 {
+        let heavy = engine.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = heavy.render_background(page, scale, 0);
+        });
+        std::thread::sleep(Duration::from_millis(2));
+        let start = Instant::now();
+        let _ = engine.render(page, scale, 0);
+        behind.push(start.elapsed());
+        let _ = handle.join();
+    }
+    line(name, "session_visible_behind_8x_full", stats(&behind));
+}
+
 /// RSS com N abas abertas, cada uma segurando 3 páginas na escala de leitura —
 /// o estado que o app mantém para abas em segundo plano. `accounted` é o que os
 /// dois caches de superfície somam; o resto do RSS é parse do Pdfium e bytes
@@ -435,7 +592,7 @@ fn bench_many_docs_rss(name: &str, path: &Path, docs: usize) {
 #[test]
 #[ignore = "bancada de desempenho; roda só com --ignored --nocapture"]
 fn perf_bench() {
-    println!("# tsuro perf bench — release, worker único, pdfium 8044");
+    println!("# tsuro perf bench — release, worker único, pdfium 8179");
     println!("# fixture,op,n,mean_ms,p50_ms,p95_ms,max_ms,...");
     for path in fixtures() {
         let name = path
@@ -464,6 +621,10 @@ fn perf_bench() {
         bench_handle_conversion(&name, &engine);
         bench_priority_latency(&name, &engine);
         bench_open_side_costs(&name, &bytes);
+        if name == "guia-folio.pdf" {
+            bench_high_zoom(&name, &engine);
+            bench_session_frame(&name, &path, &engine);
+        }
         drop(engine);
         bench_thumbnail(&name, &path);
         if name == "guia-folio.pdf" {
@@ -488,6 +649,7 @@ fn surface(width: u32, height: u32) -> PageSurface {
             rgba: vec![0; (width * height * 4) as usize],
         },
         scale: Scale::from_factor(1.0),
+        region: None,
     }
 }
 
