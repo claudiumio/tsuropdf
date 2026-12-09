@@ -72,13 +72,13 @@ fn annot_row_visible(width: f32) -> bool {
     width >= ANNOT_ROW_MIN_WIDTH
 }
 
-/// Abaixo desta largura a pílula transitória Voltar não entra na faixa: em
-/// 880 o bloco esquerdo com anotar já ocupa ~864 px e a pílula mede ~155 px,
-/// então ela empurrava imprimir/páginas/escudo para fora da janela padrão de
-/// 1024 px enquanto aparecia (F-NAV-01). O número sai das métricas do rótulo
-/// ("Voltar à página 12": Inter Medium 13 px ~110 px + ícone 14 + vão 4 +
-/// padding 20), não de uma captura.
-const BACK_HINT_MIN_WIDTH: f32 = 1040.0;
+/// Abaixo desta largura a pílula transitória Voltar não entra na faixa. O
+/// orçamento é o bloco esquerdo com anotar (~872 px, a dobra de 880) mais a
+/// pílula: rótulo curto "Voltar p. 12" / "Back to p. 12" (Inter Medium 13 px,
+/// ~70-75 px) + ícone 14 + vão 4 + padding 20, e o pior caso de três dígitos
+/// ("Voltar p. 999") cabe na folga até 1024, que é onde a janela abre
+/// (`1024×768`). O número sai das métricas do rótulo, não de uma captura.
+const BACK_HINT_MIN_WIDTH: f32 = 1000.0;
 
 fn back_hint_visible(width: f32) -> bool {
     width >= BACK_HINT_MIN_WIDTH
@@ -1331,8 +1331,8 @@ fn back_hint_pill<'a>(ready: &Ready, t: Tokens) -> Option<Element<'a, Message>> 
     let hint = ready.back_hint?;
     let body = kiri::text_style(kiri::TextKind::Body, false);
     let label = match t.lang {
-        Lang::Pt => format!("Voltar à página {}", hint.origin),
-        Lang::En => format!("Back to page {}", hint.origin),
+        Lang::Pt => format!("Voltar p. {}", hint.origin),
+        Lang::En => format!("Back to p. {}", hint.origin),
     };
     let icon: Element<'a, Message> = kiri::ori_icon("chevron-left", 14.0, t.accent);
     let pill = row![

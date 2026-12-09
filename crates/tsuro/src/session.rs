@@ -11482,12 +11482,14 @@ mod tests {
     /// pílula transitória nomeia a página de origem (F-NAV-01).
     #[test]
     fn history_back_restores_reading_context() {
-        let Some(mut ready) = sample_ready() else {
+        let Some(mut ready) = paged_ready() else {
             return;
         };
-        if ready.page_count() < 3 {
-            return;
-        }
+        assert!(
+            ready.page_count() >= 3,
+            "o salto de contexto precisa de 3 páginas, veio {}",
+            ready.page_count()
+        );
         with_temp_positions("history-context", || {
             ready.view_mode = ViewMode::Continuous;
             ready.zoom = Zoom::Manual(ZoomFactor::new(1.25));
@@ -11524,12 +11526,14 @@ mod tests {
     /// daquele ponto, sem pular direto para a primeira origem (F-NAV-01).
     #[test]
     fn nested_jumps_walk_back_one_context_at_a_time() {
-        let Some(mut ready) = sample_ready() else {
+        let Some(mut ready) = paged_ready() else {
             return;
         };
-        if ready.page_count() < 3 {
-            return;
-        }
+        assert!(
+            ready.page_count() >= 3,
+            "saltos encadeados precisam de 3 páginas, veio {}",
+            ready.page_count()
+        );
         ready.view_mode = ViewMode::Continuous;
         ready.doc_scroll_y = 100.0;
         ready.history.reset(ready.live_entry());
@@ -11571,12 +11575,14 @@ mod tests {
     /// folha e o pedido de rolagem sai nessa coordenada, não no topo.
     #[test]
     fn history_back_in_page_mode_requests_the_page_anchor() {
-        let Some(mut ready) = sample_ready() else {
+        let Some(mut ready) = paged_ready() else {
             return;
         };
-        if ready.page_count() < 3 {
-            return;
-        }
+        assert!(
+            ready.page_count() >= 3,
+            "origem em página única precisa de 3 páginas, veio {}",
+            ready.page_count()
+        );
         ready.view_mode = ViewMode::Single;
         ready.doc_scroll_y = 120.0;
         ready.history.reset(ready.live_entry());
@@ -11831,36 +11837,56 @@ mod tests {
     /// (F-NAV-01), sem sobrar espaço reservado.
     #[test]
     fn back_hint_takes_a_slot_only_while_it_fits_and_lives() {
-        let Some(mut ready) = sample_ready() else {
+        let Some(mut ready) = paged_ready() else {
             return;
         };
-        if ready.page_count() < 3 {
-            return;
-        }
+        assert!(
+            ready.page_count() >= 3,
+            "a pílula precisa de um salto de 2 páginas, veio {}",
+            ready.page_count()
+        );
         let t = Tokens::for_theme(Theme::Dark, Lang::Pt);
         ready.viewport = Viewport {
-            width: 1040.0,
-            height: 700.0,
+            width: 1024.0,
+            height: 768.0,
         };
         let bare = crate::view::command_row_left(&ready, t).len();
         ready.history.reset(ready.live_entry());
         ready.navigate_to(PageNo::from_index(2));
         assert!(ready.back_hint.is_some());
+        // A janela em que o app abre (1024×768) tem a pílula: o critério de
+        // "ação transitória indica a origem" vale no tamanho padrão.
         assert_eq!(
             crate::view::command_row_left(&ready, t).len(),
             bare + 2,
-            "fio + pílula Voltar, no orçamento de largura dela"
+            "1024: fio + pílula Voltar"
         );
-        // Em 1024 (janela padrão) a pílula não caberia sem empurrar o cluster
-        // da direita: sem orçamento ela não entra, e o comando continua no
-        // atalho, no mouse e no ⋯.
-        ready.viewport.width = 1024.0;
+        // O pior caso de rótulo, três dígitos, continua entrando nesse
+        // orçamento (a largura do texto não é medida aqui, só a decisão).
+        ready.back_hint = Some(BackHint {
+            origin: 999,
+            ticks: BACK_HINT_TICKS,
+            hovered: false,
+        });
+        assert_eq!(
+            crate::view::command_row_left(&ready, t).len(),
+            bare + 2,
+            "1024: pílula de três dígitos também entra"
+        );
+        // Abaixo do orçamento ela não entra, e o comando continua no atalho,
+        // no mouse e no ⋯.
+        ready.viewport.width = 999.0;
         assert_eq!(
             crate::view::command_row_left(&ready, t).len(),
             bare,
-            "1024: a pílula fica de fora, o resto da faixa não muda"
+            "999: a pílula fica de fora, o resto da faixa não muda"
         );
-        ready.viewport.width = 1040.0;
+        ready.viewport.width = 1024.0;
+        ready.back_hint = Some(BackHint {
+            origin: 3,
+            ticks: BACK_HINT_TICKS,
+            hovered: false,
+        });
         for _ in 0..BACK_HINT_TICKS {
             ready.back_hint_tick();
         }
@@ -17586,6 +17612,17 @@ mod tests {
         let (_, text) = ready.engine.page_data(PageNo::first()).ok()?;
         ready.pages.text[0] = Some(text);
         Some(ready)
+    }
+
+    /// Fixture de 16 páginas como `Ready` cru. Salto de mais de uma página e
+    /// origem em página única precisam de páginas de sobra: com o guia de 2
+    /// páginas a guarda de contagem pulava o teste em silêncio e o teste
+    /// passava sem executar nada (achado do revisor no #284).
+    fn paged_ready() -> Option<Ready> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../public/samples/sumario-folio.pdf");
+        let bytes = std::fs::read(&path).ok()?;
+        Document::from_bytes(OpenSource::Path(path), Arc::<[u8]>::from(bytes)).ok()
     }
 
     #[test]
