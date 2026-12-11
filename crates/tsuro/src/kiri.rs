@@ -672,6 +672,9 @@ impl Metrics {
 /// moldura de 1 px — 26 nas três plataformas.
 pub const TAB_PILL_HEIGHT: f32 = 26.0;
 
+/// Orçamento em px do nome na pílula da aba (~24 caracteres médios a 13 px).
+pub const TAB_NAME_MAX: f32 = 200.0;
+
 /// Respiro vertical da faixa de abas acima e abaixo da pílula.
 pub const TAB_STRIP_AIR: f32 = 4.0;
 

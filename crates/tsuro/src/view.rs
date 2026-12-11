@@ -1585,7 +1585,7 @@ fn topbar(session: &Session, t: Tokens) -> Element<'_, Message> {
         }
         doc_row = doc_row.push(tip(
             t,
-            text(middle_truncate(&name, 24))
+            text(crate::fit::fit(&name, kiri::TAB_NAME_MAX, body.size))
                 .size(body.size)
                 .line_height(body.line_height)
                 .color(t.ink),
