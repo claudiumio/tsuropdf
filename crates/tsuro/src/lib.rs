@@ -15,6 +15,7 @@ pub mod view;
 pub(crate) mod content;
 pub(crate) mod copy;
 pub(crate) mod engine;
+pub(crate) mod fit;
 pub(crate) mod io_atomic;
 pub(crate) mod legacy;
 #[cfg(test)]
